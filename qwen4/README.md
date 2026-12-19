@@ -3,6 +3,7 @@
 | Path | What | Guide |
 | --- | --- | --- |
 | `ps5-qwen4-strata-v0229.patch` | all engine and server changes; `git apply` on Strata v0.2.29 (`3f72fa282604`) | [05](../docs/05-engine.md) |
+| `ps5-qwen4-strata-v0235.patch` | the same changes carried over to Strata v0.2.35 (`1503ce9f3b2b`); not yet run on the console (`STRATA_VERSION=0.2.35 scripts/build-engine.sh`) | [port notes](notes/port-v0.2.35.md) |
 | `config/q4-default.json` | the server configuration (copy to `/data/build/q4/ps5/`) | [07](../docs/07-service.md) |
 | `config/q4-q4ks.json`, `q4-iq2s.json` | the same for the larger and the smaller model size | [06](../docs/06-model.md#another-model-size) |
 | `scripts/build-engine.sh`, `build-vision.sh`, `strata-vision-hip-ps5` | build the engine and the picture reader; the reader's wrapper | [05](../docs/05-engine.md) |
