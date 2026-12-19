@@ -633,7 +633,7 @@ index 661acf4..42223d7 100644
  public:
      Gemm() = default;
 diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
-index 3ddb5ed..179ca5a 100644
+index 3ddb5ed..61588d8 100644
 --- a/engine/src/core/expert_source.cpp
 +++ b/engine/src/core/expert_source.cpp
 @@ -29,6 +29,9 @@
@@ -1826,7 +1826,22 @@ index 3ddb5ed..179ca5a 100644
      stage_key_.clear();
      stage_epoch_.clear();
      stage_used_.clear();
-@@ -3375,11 +4405,47 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
+@@ -3445,8 +4475,12 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
+     // own context and aligned buffer, kept for its next batch, so concurrent batches never see each other's events.
+     constexpr uint64_t kSector = 4096, kMerge = 32ull << 20;
+     constexpr long kDepth = 256;   // requests in flight per thread; a larger batch is read in waves of this many
+-    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
+-    struct Req { int fd; uint64_t a0, size, pos; };
++    // PS5 (STRATA_PS5_DIRECT_DST=1): a window whose file range, length and destination are whole sectors is read straight
++    // into its destination (its own request, never merged), not into the scratch buffer and copied: no CPU copy of the
++    // blob, and a non-coherent pinned destination then holds DMA'd bytes only (no cache lines to write back).
++    static const bool direct_dst = [] { const char* v = std::getenv("STRATA_PS5_DIRECT_DST"); return v != nullptr && v[0] == '1'; }();
++    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; bool direct = false; const uint8_t* cached = nullptr; };
++    struct Req { int fd; uint64_t a0, size, pos; uint8_t* into = nullptr; };
+     struct Scratch {
+         uint8_t* buf = nullptr;
+         size_t cap = 0;
+@@ -3495,11 +4529,47 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
      std::sort(sc.order.begin(), sc.order.end(), [&](size_t a, size_t b) {
          return sc.win[a].file != sc.win[b].file ? sc.win[a].file < sc.win[b].file : sc.win[a].a0 < sc.win[b].a0;
      });
@@ -1874,21 +1889,6 @@ index 3ddb5ed..179ca5a 100644
          if (!sc.req.empty() && x.file == last_file) {
              Req& q = sc.req.back();
              const uint64_t end = q.a0 + q.size, xend = x.a0 + x.size;
-@@ -3445,8 +4511,12 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
-     // own context and aligned buffer, kept for its next batch, so concurrent batches never see each other's events.
-     constexpr uint64_t kSector = 4096, kMerge = 32ull << 20;
-     constexpr long kDepth = 256;   // requests in flight per thread; a larger batch is read in waves of this many
--    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
--    struct Req { int fd; uint64_t a0, size, pos; };
-+    // PS5 (STRATA_PS5_DIRECT_DST=1): a window whose file range, length and destination are whole sectors is read straight
-+    // into its destination (its own request, never merged), not into the scratch buffer and copied: no CPU copy of the
-+    // blob, and a non-coherent pinned destination then holds DMA'd bytes only (no cache lines to write back).
-+    static const bool direct_dst = [] { const char* v = std::getenv("STRATA_PS5_DIRECT_DST"); return v != nullptr && v[0] == '1'; }();
-+    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; bool direct = false; const uint8_t* cached = nullptr; };
-+    struct Req { int fd; uint64_t a0, size, pos; uint8_t* into = nullptr; };
-     struct Scratch {
-         uint8_t* buf = nullptr;
-         size_t cap = 0;
 @@ -3539,7 +4609,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
              std::memset(&c, 0, sizeof c);
              c.aio_lio_opcode = IOCB_CMD_PREAD;
