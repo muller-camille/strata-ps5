@@ -1,0 +1,349 @@
+diff -ruN a/arch/x86/kernel/setup.c b/arch/x86/kernel/setup.c
+--- a/arch/x86/kernel/setup.c
++++ b/arch/x86/kernel/setup.c
+@@ -19,6 +19,7 @@
+ #include <linux/iscsi_ibft.h>
+ #include <linux/kexec_handover.h>
+ #include <linux/memblock.h>
++#include <linux/ps5_dmafence.h>
+ #include <linux/panic_notifier.h>
+ #include <linux/pci.h>
+ #include <linux/random.h>
+@@ -1088,6 +1089,9 @@
+ 
+ 	e820__memblock_setup();
+ 
++	/* PS5: fence low memory the data fabric may refuse device DMA into (ps5_dmafence=). */
++	ps5_dmafence_reserve();
++
+ 	/*
+ 	 * Needs to run after memblock setup because it needs the physical
+ 	 * memory size.
+diff -ruN a/include/linux/ps5_dmafence.h b/include/linux/ps5_dmafence.h
+--- a/include/linux/ps5_dmafence.h
++++ b/include/linux/ps5_dmafence.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_PS5_DMAFENCE_H
++#define _LINUX_PS5_DMAFENCE_H
++
++#include <linux/init.h>
++
++/* Reserve the ps5_dmafence= window's free memblock ranges (mm/ps5_dmafence.c). */
++void __init ps5_dmafence_reserve(void);
++
++#endif
+diff -ruN a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -65,6 +65,7 @@
+ memory-hotplug-$(CONFIG_MEMORY_HOTPLUG) += memory_hotplug.o
+ 
+ obj-y += page-alloc.o
++obj-y += ps5_dmafence.o
+ obj-y += page_frag_cache.o
+ obj-y += init-mm.o
+ obj-y += memblock.o
+diff -ruN a/mm/ps5_dmafence.c b/mm/ps5_dmafence.c
+--- a/mm/ps5_dmafence.c
++++ b/mm/ps5_dmafence.c
+@@ -0,0 +1,299 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ps5_dmafence: low memory a PS5's data fabric may refuse device DMA into,
++ * kept from the page allocator until a test proves it.
++ *
++ * On a PS5 under Linux, some pages the loader's e820 map calls System RAM are
++ * pages the firmware keeps: a device's DMA write into one is refused (a
++ * correctable machine check, MCA status dc2030000002085b, in 256-byte slices
++ * of the 4 KiB page) and the transfer completes without its data. An NVMe
++ * drive's reads into such page-cache pages wrote zeros back to the disk later
++ * (150-280 MiB, 2026-12-14). memmap=SIZE$START removes the region outright:
++ * its pages get no struct page and can never be tested or given back.
++ *
++ * ps5_dmafence=SIZE@START instead reserves in memblock, right after the e820
++ * map is loaded, every range of [START, START+SIZE) memblock still has free
++ * (so never the kernel image or the initrd, wherever KASLR put them). The
++ * pages exist but the allocator never sees them. Then:
++ *
++ *   /dev/ps5_dmafence (root): mmap at file offset (phys - START) maps fenced
++ *     pages as ordinary pages (vm_insert_page), so devices can DMA into them
++ *     through user-buffer paths (O_DIRECT reads, hipHostRegister).
++ *   /sys/kernel/ps5_dmafence/window   "START SIZE" (hex, physical)
++ *   /sys/kernel/ps5_dmafence/ranges   each fenced range, "BASE END" (hex)
++ *   /sys/kernel/ps5_dmafence/bad      write physical addresses (hex): those
++ *                                     pages stay fenced until reboot
++ *   /sys/kernel/ps5_dmafence/release  write 1: free every fenced page that is
++ *                                     neither bad nor mapped
++ *   /sys/kernel/ps5_dmafence/status   counts
++ *
++ * Fail-safe: with no test, or a test that fails, nothing is released and the
++ * window stays fenced as memmap= would keep it.
++ */
++#include <linux/init.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/miscdevice.h>
++#include <linux/fs.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/bitmap.h>
++#include <linux/kstrtox.h>
++#include <linux/ctype.h>
++#include <linux/ps5_dmafence.h>
++
++/* Ranges tracked for test and release; any further fenced range stays fenced. */
++#define FENCE_RANGES 256
++
++struct fence_range {
++	phys_addr_t base;
++	phys_addr_t end;
++};
++
++static phys_addr_t fence_start, fence_size;
++static struct fence_range fence[FENCE_RANGES];
++static int fence_nr;
++static unsigned long fence_untracked;	/* pages fenced past the table: never released */
++static unsigned long fence_pages;	/* pages in the window */
++static unsigned long *page_bad;		/* per window page */
++static unsigned long *page_freed;	/* per window page */
++static DEFINE_MUTEX(fence_lock);
++
++static int __init parse_fence(char *p)
++{
++	if (!p)
++		return -EINVAL;
++	fence_size = memparse(p, &p);
++	if (*p == '@')
++		fence_start = memparse(p + 1, &p);
++	fence_start = PAGE_ALIGN(fence_start);
++	fence_size &= PAGE_MASK;
++	return 0;
++}
++early_param("ps5_dmafence", parse_fence);
++
++/*
++ * Reserve what memblock has free in the window. Ranges are collected and then
++ * reserved (reserving changes the list being walked), in rounds until none is
++ * left, so a window with more holes than the table still ends fully fenced.
++ */
++void __init ps5_dmafence_reserve(void)
++{
++	struct fence_range round[16];
++	phys_addr_t s, e, end = fence_start + fence_size;
++	unsigned long fenced = 0;
++	int n, k;
++	u64 i;
++
++	if (!fence_size)
++		return;
++	do {
++		n = 0;
++		for_each_free_mem_range(i, NUMA_NO_NODE, MEMBLOCK_NONE, &s, &e, NULL) {
++			s = PAGE_ALIGN(max(s, fence_start));
++			e = min(e, end) & PAGE_MASK;
++			if (s >= e)
++				continue;
++			round[n].base = s;
++			round[n].end = e;
++			if (++n == ARRAY_SIZE(round))
++				break;
++		}
++		for (k = 0; k < n; k++) {
++			memblock_reserve(round[k].base, round[k].end - round[k].base);
++			fenced += (round[k].end - round[k].base) >> PAGE_SHIFT;
++			if (fence_nr < FENCE_RANGES)
++				fence[fence_nr++] = round[k];
++			else
++				fence_untracked += (round[k].end - round[k].base) >> PAGE_SHIFT;
++		}
++	} while (n == ARRAY_SIZE(round));
++	pr_info("ps5_dmafence: %lu pages fenced in [%pa, %pa) as %d ranges (%lu untracked)\n",
++		fenced, &fence_start, &end, fence_nr, fence_untracked);
++}
++
++static bool fenced(phys_addr_t pa)
++{
++	int k;
++
++	for (k = 0; k < fence_nr; k++)
++		if (pa >= fence[k].base && pa < fence[k].end)
++			return true;
++	return false;
++}
++
++static unsigned long window_index(phys_addr_t pa)
++{
++	return (pa - fence_start) >> PAGE_SHIFT;
++}
++
++/* Fenced pages, not released, as ordinary pages of the caller's mapping. */
++static int fence_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	unsigned long first = vma->vm_pgoff, n = vma_pages(vma), i;
++	int ret = 0;
++
++	if (first >= fence_pages || n > fence_pages - first)
++		return -EINVAL;
++	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
++	mutex_lock(&fence_lock);
++	for (i = 0; i < n && !ret; i++) {
++		phys_addr_t pa = fence_start + ((phys_addr_t)(first + i) << PAGE_SHIFT);
++
++		if (!fenced(pa) || test_bit(first + i, page_freed)) {
++			ret = -EINVAL;	/* map only fenced ranges, as /ranges lists them */
++			break;
++		}
++		ret = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT), pfn_to_page(PHYS_PFN(pa)));
++	}
++	mutex_unlock(&fence_lock);
++	return ret;
++}
++
++static const struct file_operations fence_fops = {
++	.owner = THIS_MODULE,
++	.mmap = fence_mmap,
++};
++
++static struct miscdevice fence_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "ps5_dmafence",
++	.fops = &fence_fops,
++	.mode = 0600,
++};
++
++static ssize_t window_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0x%llx 0x%llx\n", (u64)fence_start, (u64)fence_size);
++}
++
++static ssize_t ranges_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	int k, len = 0;
++
++	for (k = 0; k < fence_nr; k++)
++		len += sysfs_emit_at(buf, len, "0x%llx 0x%llx\n", (u64)fence[k].base, (u64)fence[k].end);
++	return len;
++}
++
++static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	unsigned long tracked = 0, bad, freed;
++	int k;
++
++	mutex_lock(&fence_lock);
++	for (k = 0; k < fence_nr; k++)
++		tracked += (fence[k].end - fence[k].base) >> PAGE_SHIFT;
++	bad = bitmap_weight(page_bad, fence_pages);
++	freed = bitmap_weight(page_freed, fence_pages);
++	mutex_unlock(&fence_lock);
++	return sysfs_emit(buf, "fenced %lu bad %lu released %lu untracked %lu\n",
++			  tracked - freed + fence_untracked, bad, freed, fence_untracked);
++}
++
++/* Physical addresses (hex), separated by blanks or newlines. */
++static ssize_t bad_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
++{
++	char word[24];
++	const char *p = buf, *end = buf + count;
++	unsigned long long pa;
++	size_t len;
++
++	mutex_lock(&fence_lock);
++	while (p < end) {
++		while (p < end && isspace(*p))
++			p++;
++		for (len = 0; p + len < end && !isspace(p[len]); len++)
++			;
++		if (!len)
++			break;
++		if (len >= sizeof(word)) {
++			mutex_unlock(&fence_lock);
++			return -EINVAL;
++		}
++		memcpy(word, p, len);
++		word[len] = 0;
++		p += len;
++		if (kstrtoull(word, 16, &pa)) {
++			mutex_unlock(&fence_lock);
++			return -EINVAL;
++		}
++		if (pa >= fence_start && pa < fence_start + fence_size)
++			set_bit(window_index(pa), page_bad);
++	}
++	mutex_unlock(&fence_lock);
++	return count;
++}
++
++static ssize_t release_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
++{
++	unsigned long freed = 0, busy = 0, bad = 0;
++	phys_addr_t pa;
++	bool yes;
++	int k;
++
++	if (kstrtobool(buf, &yes) || !yes)
++		return -EINVAL;
++	mutex_lock(&fence_lock);
++	for (k = 0; k < fence_nr; k++) {
++		for (pa = fence[k].base; pa < fence[k].end; pa += PAGE_SIZE) {
++			unsigned long idx = window_index(pa);
++			struct page *page = pfn_to_page(PHYS_PFN(pa));
++
++			if (test_bit(idx, page_freed))
++				continue;
++			if (test_bit(idx, page_bad)) {
++				bad++;
++				continue;
++			}
++			/* Still mapped by a test (or pinned): stays fenced. */
++			if (page_count(page) != 1 || folio_mapped(page_folio(page)) || !PageReserved(page)) {
++				busy++;
++				continue;
++			}
++			free_reserved_page(page);
++			set_bit(idx, page_freed);
++			freed++;
++		}
++	}
++	mutex_unlock(&fence_lock);
++	pr_info("ps5_dmafence: released %lu pages (%lu MiB); %lu bad and %lu busy stay fenced\n",
++		freed, freed >> (20 - PAGE_SHIFT), bad, busy);
++	return count;
++}
++
++static struct kobj_attribute window_attr = __ATTR_RO(window);
++static struct kobj_attribute ranges_attr = __ATTR_RO(ranges);
++static struct kobj_attribute status_attr = __ATTR_RO(status);
++static struct kobj_attribute bad_attr = __ATTR(bad, 0200, NULL, bad_store);
++static struct kobj_attribute release_attr = __ATTR(release, 0200, NULL, release_store);
++
++static struct attribute *fence_attrs[] = {
++	&window_attr.attr, &ranges_attr.attr, &status_attr.attr, &bad_attr.attr, &release_attr.attr, NULL,
++};
++
++static const struct attribute_group fence_group = { .attrs = fence_attrs };
++
++static int __init ps5_dmafence_init(void)
++{
++	struct kobject *kobj;
++	int ret;
++
++	if (!fence_nr)
++		return 0;
++	fence_pages = fence_size >> PAGE_SHIFT;
++	page_bad = bitmap_zalloc(fence_pages, GFP_KERNEL);
++	page_freed = bitmap_zalloc(fence_pages, GFP_KERNEL);
++	if (!page_bad || !page_freed)
++		return -ENOMEM;	/* nothing can be released: the window stays fenced */
++	ret = misc_register(&fence_dev);
++	if (ret)
++		return ret;
++	kobj = kobject_create_and_add("ps5_dmafence", kernel_kobj);
++	if (!kobj)
++		return -ENOMEM;
++	return sysfs_create_group(kobj, &fence_group);
++}
++late_initcall(ps5_dmafence_init);

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build the PS5 kernel used by this setup on a Linux PC with Docker: Linux 7.3.3 + ps5-linux-patches da36fbe (its
-# linux.patch, .config and ps5_vcn.bin) + gfx1013-runlist-flush.patch from this folder. Every download is checked
-# against the SHA-256 it had when this setup was built (9 Dec 2026).
+# linux.patch, .config and ps5_vcn.bin) + gfx1013-runlist-flush.patch, then the low-memory DMA fence
+# (ps5-dmafence.patch, xhci-dma-bounce.patch, xhci-dma-bounce-skip.patch; ps5-dmafence.md) from this folder.
+# Every download is checked against the SHA-256 it had when this setup was built (9 Dec 2026).
 #
 #   ./make-kernel.sh [WORKDIR]          default WORKDIR: /var/tmp/ps5-kernel  (needs ~12 GB free; 15-40 min)
 #
@@ -33,7 +34,9 @@ sha bbd15ab65e76178c2918e8224b6ab4ab1711f1b59d935ee131ab188a9712e596 ps5-linux-p
 echo "== unpack and patch"
 rm -rf linux-$KVER
 tar xf linux-$KVER.tar.xz
-( cd linux-$KVER && patch -p1 -s < ../linux.patch && patch -p1 -s < "$HERE/gfx1013-runlist-flush.patch" )
+( cd linux-$KVER && patch -p1 -s < ../linux.patch && patch -p1 -s < "$HERE/gfx1013-runlist-flush.patch" \
+    && patch -p1 -s < "$HERE/ps5-dmafence.patch" && patch -p1 -s < "$HERE/xhci-dma-bounce.patch" \
+    && patch -p1 -s < "$HERE/xhci-dma-bounce-skip.patch" )
 cp "$HERE/build-kernel.sh" "$HERE/build-initrd.sh" .
 
 echo "== build the kernel (debian:trixie, gcc 14, as upstream); log: $W/kmake.log"
