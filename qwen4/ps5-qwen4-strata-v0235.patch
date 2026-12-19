@@ -5437,7 +5437,7 @@ index 18a3684..4d3bb73 100644
              const strata::core::PcieModel& pm = drive.d.pcie_model;
              std::printf("%-24s CPU %.0f us + %.0f an expert + %.0f a PCIe one, GPU %.0f us + %.0f a PCIe expert (the "
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 5c95a72..95d98c9 100644
+index 5c95a72..95ac10a 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
 @@ -450,6 +450,56 @@ def end_leftover_engines(exe: str) -> None:
@@ -5675,17 +5675,17 @@ index 5c95a72..95d98c9 100644
  
  
      def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
-+        """_prepare(), and once more without the pictures the engine had no memory for ("shared_ram")."""
++        """_prepare_once(), and once more without the pictures the engine had no memory for ("shared_ram")."""
 +        try:
-+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel)
++            return self._prepare_once(messages, tools, kwargs, max_new, force, req, cancel)
 +        except PictureNoMemory as e:
 +            n = self._omit_new_pictures(messages, str(e))
 +            if not n:
 +                raise
 +            print(f"[strata] images: {n} picture(s) left out of the prompt: {e}", flush=True)
-+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel)
++            return self._prepare_once(messages, tools, kwargs, max_new, force, req, cancel)
 +
-+    def _prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
++    def _prepare_once(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
          """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
          the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
          prompt; with thinking, Service.run writes it once the thinking is over."""
