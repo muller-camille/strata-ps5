@@ -1,0 +1,48 @@
+diff -ruN a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -733,6 +733,32 @@
+ 		 "Fabric rejects device writes to some pages the e820 map still "
+ 		 "reports as usable, which wedges the controller). Default on.");
+ 
++/*
++ * (magnitude_ps5) Controllers whose DMA is not bounced, by PCI name, comma-separated: a controller
++ * kept for ps5_dmafence's USB test, so its DMA writes reach the fenced pages being tested. The
++ * controller of the root disk must never be listed: a refused write hangs it.
++ */
++static char *dma_bounce_skip;
++module_param(dma_bounce_skip, charp, 0444);
++MODULE_PARM_DESC(dma_bounce_skip,
++		 "Controllers (PCI names, comma-separated) whose DMA is not bounced, "
++		 "for a DMA test (ps5_dmafence). Never the root disk's controller.");
++
++static bool xhci_pci_bounce_skipped(struct pci_dev *dev)
++{
++	const char *name = pci_name(dev), *p = dma_bounce_skip;
++	size_t len = strlen(name);
++
++	while (p && *p) {
++		if (!strncmp(p, name, len) && (p[len] == ',' || !p[len]))
++			return true;
++		p = strchr(p, ',');
++		if (p)
++			p++;
++	}
++	return false;
++}
++
+ static int xhci_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
+ {
+ 	if (IS_ENABLED(CONFIG_USB_XHCI_PCI_RENESAS) &&
+@@ -743,8 +769,10 @@
+ 	    pci_match_id(pci_ids_prom21, dev))
+ 		return -ENODEV;
+ 
+-	if (force_dma_bounce)
++	if (force_dma_bounce && !xhci_pci_bounce_skipped(dev))
+ 		dev_set_dma_force_bounce(&dev->dev);
++	else if (force_dma_bounce)
++		dev_info(&dev->dev, "DMA not bounced (xhci_pci.dma_bounce_skip)\n");
+ 
+ 	return xhci_pci_common_probe(dev, id);
+ }

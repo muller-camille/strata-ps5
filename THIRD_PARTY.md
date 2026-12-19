@@ -10,7 +10,8 @@ from its own source, or (where marked) partly contained here as a patch.
 | --- | --- | --- | --- |
 | [Strata](https://github.com/Niko1221/Strata) v0.2.29 by Niko1221 and contributors | engine, server, picture reader, model tools; `qwen4/ps5-qwen4-strata-v0229.patch` modifies it | MIT | patch contained, source downloaded |
 | [ps5-linux](https://github.com/ps5-linux) (ps5-linux-patches `da36fbe`, the loader, the Ubuntu image) | Linux on the PS5 | GPL-2.0 (kernel), per package | downloaded / copied from your own boot drive |
-| Linux kernel 7.3.3 | `linux/kernel/gfx1013-runlist-flush.patch` changes its `amdgpu` driver; the patched kernel stays GPL-2.0 | GPL-2.0 | patch contained, source downloaded |
+| Linux kernel 7.3.3 | `linux/kernel/gfx1013-runlist-flush.patch` changes its `amdgpu` driver, `linux/kernel/ps5-dmafence.patch` adds the low-memory DMA fence (`mm/ps5_dmafence.c`); the patched kernel stays GPL-2.0 | GPL-2.0 | patch contained, source downloaded |
+| [muftiomar/ps5-linux-dma-bounce-fix](https://github.com/muftiomar/ps5-linux-dma-bounce-fix) | `linux/kernel/xhci-dma-bounce.patch` (xHCI DMA through the swiotlb buffer); `xhci-dma-bounce-skip.patch` extends it | GPL-2.0 (kernel) | patch contained |
 | Ubuntu 26.04 packages, `linux-firmware` | the SSD system (`linux/ssd-os/packages.txt`) | per package | downloaded |
 | [ROCm](https://rocm.docs.amd.com/) 7.2.4 (AMD) | HIP runtime, compilers, rocBLAS, hipBLASLt | AMD's licenses (mostly MIT) | downloaded |
 | [boondocklabs/rocm-libraries](https://github.com/boondocklabs/rocm-libraries), branch `gfx1013-cyanskillfish` (ROCm PR #8838) | rocBLAS for gfx1013 | MIT | downloaded |

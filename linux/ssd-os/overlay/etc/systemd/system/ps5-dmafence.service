@@ -1,0 +1,28 @@
+# The ps5_dmafence boot test (linux/kernel/ps5-dmafence.md): prove the fenced low memory by NVMe, GPU and (optionally)
+# USB DMA before the server starts, mark the bad pages, and release the rest when
+# /etc/default/ps5-dmafence sets PS5_DMAFENCE_RELEASE=--release. Without that, it only measures.
+# ps5-dmafence-run (linux/ssd-os/overlay/usr/local/sbin/ps5-dmafence-run) reads that file and builds the test's arguments.
+#
+# The root disk's USB controller is never tested: a refused DMA write hangs it (validation boot 1,
+# 2026-12-15: the machine never finished booting). The kernel confines the xHCI controllers' DMA to
+# the swiotlb buffer, outside the window (xhci_pci.force_dma_bounce); the USB stage uses a second disk
+# on a controller left unbounced (xhci_pci.dma_bounce_skip).
+[Unit]
+Description=PS5 DMA fence: test the fenced low memory, release the proven pages
+ConditionPathExists=/dev/ps5_dmafence
+ConditionPathExists=/usr/local/sbin/ps5-dmafence-test
+RequiresMountsFor=/data
+Requires=dev-nvme0n1.device
+After=dev-nvme0n1.device systemd-modules-load.service
+Before=qwen4.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ps5-dmafence-run
+Environment=LD_LIBRARY_PATH=/opt/rocm/lib
+# The USB stage reads the window twice over USB 2 (about 80 s at 25 MB/s).
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target
