@@ -130,7 +130,7 @@ puts it there and starts it.
 `cmdline.txt` on the SSD's FAT partition (`/boot/efi/cmdline.txt` on the running system), one line:
 
 ```
-root=LABEL=ps5llm rw rootwait console=ttyTitania0 console=tty0 video=DP-1:1920x1080@60 mitigations=off idle=halt preempt=full amdgpu.gttsize=13200 cpufreq.default_governor=performance ttm.pages_limit=2621440 amdgpu.no_system_mem_limit=1
+root=LABEL=ps5llm rw rootwait console=ttyTitania0 console=tty0 video=DP-1:1920x1080@60 mitigations=off idle=halt preempt=full amdgpu.gttsize=13200 cpufreq.default_governor=performance ttm.pages_limit=2621440 amdgpu.no_system_mem_limit=1 ps5_dmafence=1008M@16M
 ```
 
 | Parameter | Why |
@@ -140,6 +140,7 @@ root=LABEL=ps5llm rw rootwait console=ttyTitania0 console=tty0 video=DP-1:1920x1
 | `cpufreq.default_governor=performance` | kernel 7.3.3 adds CPU clock scaling; this keeps every core at 3.2 GHz, as on 7.2.3 |
 | `ttm.pages_limit=2621440` | lets the GPU use up to 10 GiB of RAM. The default is half the RAM (7.05 GiB): the int8 K/V at 256K was refused, and the GPU paused for seconds when the limit was near |
 | `amdgpu.no_system_mem_limit=1` | the GPU compute driver's own system-memory limit (~12.4 GiB) counts the engine's page-locked RAM tier; without this the picture reader's GPU memory is refused although RAM is free |
+| `ps5_dmafence=1008M@16M` | fences 16 MiB-1 GiB at boot: some of those pages silently drop device DMA writes (zero-filled files from the M.2). `ps5-dmafence.service` proves the pages by NVMe and GPU DMA before the server starts and gives the good ones back (`cat /sys/kernel/ps5_dmafence/status`). Needs this setup's kernel. [linux/kernel/ps5-dmafence.md](../linux/kernel/ps5-dmafence.md) |
 
 To change it: `sudo nano /boot/efi/cmdline.txt`, keep one line, reboot (power off and on).
 

@@ -17,7 +17,7 @@
 | --- | --- |
 | CPU | AMD Zen 2, 8 cores / 16 threads at 3.2 GHz |
 | GPU | gfx1013 ("Cyan Skillfish", the BC-250's chip), 36 CUs, wave32, PCI ID `1002:13fc`, up to 2230 MHz with kernel 7.3.3 |
-| RAM | 14.4 GiB visible to Linux, shared by CPU and GPU; 512 MiB VRAM carve-out (`vram.txt`) |
+| RAM | 14.4 GiB visible to Linux, shared by CPU and GPU; 512 MiB VRAM carve-out (`vram.txt`). The low GiB is fenced at boot and its proven pages given back ([ps5_dmafence](../linux/kernel/ps5-dmafence.md); one console: MemTotal 15352 MiB) |
 | GPU memory | about 7 GiB device memory; the rest of the model's working set is page-locked host RAM |
 | M.2 | PCIe 4.0 x4, reads up to ~5.3 GB/s |
 

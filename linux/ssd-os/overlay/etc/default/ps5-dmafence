@@ -1,0 +1,10 @@
+# ps5-dmafence-run, at every boot (ps5-dmafence.service; linux/kernel/ps5-dmafence.md).
+# The NVMe and GPU stages always run. With the release on, the pages every stage passed go back to Linux
+# (about 900 MiB more RAM); the pages a device refused stay fenced. Comment it out to only measure.
+PS5_DMAFENCE_RELEASE=--release
+# Optional USB stage: a second USB disk in a front port (controller 0000:20:00.5), with
+# xhci_pci.dma_bounce_skip=0000:20:00.5 added to the boot line, and a region of it that holds data
+# (few all-zero pages). It is only read, and set read-only first. Never the root disk's controller.
+#PS5_DMAFENCE_USB_DEV=/dev/disk/by-id/usb-...
+#PS5_DMAFENCE_USB_OFFSET=1073741824
+#PS5_DMAFENCE_USB_LENGTH=268435456

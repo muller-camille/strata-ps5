@@ -7,12 +7,14 @@ T=/target
 C() { chroot "$T" "$@"; }
 grep -q resolute "$T/etc/os-release" || { echo "no Ubuntu 26.04 root at $T" >&2; exit 1; }
 
-echo "== overlay (network, journal in RAM, zram, unused drivers off, sshd, apt, qwen4.service)"
+echo "== overlay (network, journal in RAM, zram, unused drivers off, sshd, apt, qwen4.service, ps5-dmafence)"
 cp -a --no-preserve=ownership /kit/overlay/. "$T/"
 chown -R root:root "$T/etc/hostname" "$T/etc/hosts" "$T/etc/systemd" "$T/etc/modprobe.d" "$T/etc/apt" \
-  "$T/etc/ssh/sshd_config.d" "$T/usr/local/sbin/qwen4-start"
-chmod 755 "$T/usr/local/sbin/qwen4-start"
-chmod 644 "$T/etc/hostname" "$T/etc/hosts" "$T/etc/systemd/system/qwen4.service"
+  "$T/etc/ssh/sshd_config.d" "$T/usr/local/sbin/qwen4-start" "$T/usr/local/sbin/ps5-dmafence-run" \
+  "$T/etc/default/ps5-dmafence" "$T/usr/local/src/ps5-dmafence"
+chmod 755 "$T/usr/local/sbin/qwen4-start" "$T/usr/local/sbin/ps5-dmafence-run"
+chmod 644 "$T/etc/hostname" "$T/etc/hosts" "$T/etc/systemd/system/qwen4.service" \
+  "$T/etc/systemd/system/ps5-dmafence.service" "$T/etc/default/ps5-dmafence"
 
 echo "== fstab, time zone, machine id"
 cat > "$T/etc/fstab" <<EOF
@@ -44,7 +46,7 @@ C id ps5
 
 echo "== services"
 C systemctl set-default multi-user.target
-C systemctl enable systemd-networkd.service systemd-networkd-wait-online.service qwen4.service
+C systemctl enable systemd-networkd.service systemd-networkd-wait-online.service qwen4.service ps5-dmafence.service
 for u in apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer e2scrub_all.timer e2scrub_reap.service \
          fstrim.timer motd-news.timer; do
   C systemctl mask "$u" >/dev/null
@@ -60,6 +62,9 @@ if [ "${ROCM:-1}" = 1 ]; then
     rocm-hip-runtime rocminfo rocblas rocblas-dev hipblas hipblas-dev hipblaslt hipblaslt-dev hipcc hip-dev \
     libopenblas-dev libmsgpack-cxx-dev
   C apt-get clean
+  echo "== ps5-dmafence-test (the boot test of the low-memory DMA fence, linux/kernel/ps5-dmafence.md)"
+  C /opt/rocm/bin/hipcc -O2 --offload-arch=gfx1013 -o /usr/local/sbin/ps5-dmafence-test \
+    /usr/local/src/ps5-dmafence/ps5-dmafence-test.hip
   umount -R "$T/sys" "$T/dev" "$T/proc"; trap - EXIT
   C ls -d /opt/rocm-7.2.4 /opt/rocm/llvm/bin/clang++ /opt/rocm/lib/librocroller.so.1   # (/opt/rocm is an absolute link)
 fi

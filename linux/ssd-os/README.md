@@ -16,3 +16,4 @@ and `vram.txt` (with `ps5_autoloader/`, if you have one) from your ps5-linux boo
 | `etc/modprobe.d/ps5-gfx1013-runlist.conf` | `amdgpu ps5_gfx1013_runlist_flush=3` |
 | `etc/ssh/sshd_config.d/ps5llm.conf` | no root logins |
 | `etc/apt/...` | no recommended packages; AMD's ROCm 7.2.4 repository, pinned |
+| `etc/systemd/system/ps5-dmafence.service`, `usr/local/sbin/ps5-dmafence-run`, `etc/default/ps5-dmafence`, `usr/local/src/ps5-dmafence/` | the low-memory DMA fence's boot test and release ([../kernel/ps5-dmafence.md](../kernel/ps5-dmafence.md)); `configure.sh` builds the test with ROCm's `hipcc` |
