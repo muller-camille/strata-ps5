@@ -1,5 +1,5 @@
 diff --git a/engine/cmake/hip_backend.cmake b/engine/cmake/hip_backend.cmake
-index d2ebe26..6c29385 100644
+index d2ebe26..461e73b 100644
 --- a/engine/cmake/hip_backend.cmake
 +++ b/engine/cmake/hip_backend.cmake
 @@ -12,7 +12,7 @@ endif()
@@ -11,6 +11,22 @@ index d2ebe26..6c29385 100644
  # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
  # spaces, which foreach(IN LISTS) would otherwise treat as one element.
  string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
+@@ -136,6 +136,15 @@ if("gfx1150" IN_LIST STRATA_HIP_ARCH_LIST)
+   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_GFX1150=1)
+   message(STATUS "Strata: gfx1150 (Strix Point) host paths compiled in (STRATA_HIP_GFX1150)")
+ endif()
++# PS5 (gfx1013 only): leave out the kernel variants this chip never launches - the interleaved MMVQ family (its prefetch
++# variants are picked for sm_120 cards) and the R9700 / Strix Halo variants of the grouped experts.  ROCm keeps every
++# loaded code object twice in RAM (the GPU's copy and the loader's), and that RAM is the expert cache's here.
++option(STRATA_PS5_SLIM "gfx1013-only builds: leave out the kernel variants the PS5 never launches (default ON)" ON)
++if(STRATA_PS5_SLIM AND "${STRATA_HIP_ARCH_LIST}" STREQUAL "gfx1013")
++  set_property(SOURCE src/kernels/cuda/native_mmvq.cu src/kernels/cuda/iq_kernels.cu
++    APPEND PROPERTY COMPILE_DEFINITIONS STRATA_PS5_SLIM=1)
++  message(STATUS "Strata: PS5 slim kernels ON (STRATA_PS5_SLIM)")
++endif()
+ target_link_libraries(strata_hip_runtime INTERFACE hip::host)
+ # The shim renames the CUDA runtime to HIP, force-included into every host and device source. On Windows the host
+ # compiler is ROCm's clang++ too (tools/hip/build_windows.bat: CMake refuses to mix cl.exe with Clang HIP), which takes
 diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
 index 3ac697e..e6a931b 100644
 --- a/engine/cmake/strata_gpu_engine.cmake
@@ -28,6 +44,248 @@ index 3ac697e..e6a931b 100644
    add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
    target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
    target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+diff --git a/engine/include/strata/core/conversation_file.hpp b/engine/include/strata/core/conversation_file.hpp
+index fd516fa..dbe5d1f 100644
+--- a/engine/include/strata/core/conversation_file.hpp
++++ b/engine/include/strata/core/conversation_file.hpp
+@@ -245,6 +245,28 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
+                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
+                        SessionStatus* status = nullptr);
+ 
++// The reverse of SessionKvSource: one K/V layer written from the file's read block straight to where it lives, without a
++// host copy of it first.  `sizes` are the exact bytes each part must have in the file, `take` the leading bytes of each
++// that are written (less than `sizes` when only a prefix of the conversation is wanted); `write(part, offset, src, n)`
++// is complete on return (the block is reused).
++struct SessionKvTarget {
++    int format = 0;
++    int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
++    std::array<size_t, 5> sizes{}, take{};
++    std::function<bool(size_t part, size_t offset, const void* src, size_t n)> write;
++    std::function<std::string()> error;
++};
++// Asked once everything but the K/V is parsed (`meta`, its kv empty) and before the first write: the layers' targets in
++// file order, or false (with `why`) to refuse the file.
++using SessionKvTargets = std::function<bool(const SavedConversation& meta, std::vector<SessionKvTarget>& targets,
++                                            std::string& why)>;
++// session_file_read with the K/V written to `targets` as it is read; `meta` gets the rest.  The payload hash is known only
++// at the end, so unlike session_file_read a failure can come after writes: `written` says whether any target was touched
++// (its content is then undefined).  On failure `meta` is unchanged.
++bool session_file_read_into(const std::string& path, const SessionFileIdentity& id, SavedConversation& meta,
++                            const SessionKvTargets& targets, bool& written, size_t& bytes, std::string& error,
++                            const SessionReadLimits& limits = {}, SessionStatus* status = nullptr);
++
+ // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
+ // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
+ // folder (\\server\share\dir\) and gives a drive root (C:\); empty for a bare file name (the current folder).
+diff --git a/engine/include/strata/core/conversation_snapshot.hpp b/engine/include/strata/core/conversation_snapshot.hpp
+index a95b6ac..421eb24 100644
+--- a/engine/include/strata/core/conversation_snapshot.hpp
++++ b/engine/include/strata/core/conversation_snapshot.hpp
+@@ -46,6 +46,12 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& state,
+ // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
+ bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
+                             int64_t upto, bool include_index, std::string& error);
++// Disk restore without a host copy: the layer's authoritative K/V as a streamed target for a file captured at `captured`
++// tokens, of which the first `upto` are wanted (the leading bytes of each part, as conversation_kv_restore_prefix).  After
++// the last write the caller refreshes each layer's residency (conversation_kv_target_done).
++bool conversation_kv_target(SessionKvTarget& target, const QsaState& state, const ModelGeometry& g,
++                            int64_t captured, int64_t upto, bool include_index, std::string& error);
++bool conversation_kv_target_done(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
+ // The bytes of each K/V part (k, v, k_scale, v_scale, pooled) a snapshot of `upto` tokens holds: no state read.
+ bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
+                                 std::array<uint64_t, 5>& sizes, std::string& error);
+@@ -148,6 +154,18 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
+ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
+                                    const ConversationView& view, const SessionState& session,
+                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
++// Disk restore without a host copy of the K/V, the reverse of conversation_snapshot_sources.  targets: `meta` (everything but
++// the K/V, as session_file_read_into hands it over) is validated like conversation_snapshot_validate, the device is
++// synchronized, and one target per QSA layer then the draft is made for its first `upto` tokens.  finish, once the file was
++// read whole: the residency, and with `running_state` the live running state (upto == the live tokens; else the caller mounts
++// a checkpoint taken at `upto`).  A failure after a target was written leaves the session's state undefined: the caller reads
++// the prompt from its start (or ends).
++bool conversation_snapshot_targets(std::vector<SessionKvTarget>& targets, const SavedConversation& meta, int64_t upto,
++                                   const SessionState& session, const ModelGeometry& g, const QsaState* draft,
++                                   std::string& error);
++bool conversation_snapshot_targets_finish(const SavedConversation& meta, int64_t upto, bool running_state,
++                                          SessionState& session, const ModelGeometry& g, const QsaState* draft,
++                                          std::string& error);
+ bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
+                                     const ModelGeometry& g, const QsaState& draft, std::string& error);
+ /// #2409: true when a restore (or a copy) on CUDA device `device` from the calling thread creates no copy stream: this
+diff --git a/engine/include/strata/core/conversation_spill.hpp b/engine/include/strata/core/conversation_spill.hpp
+index db8cefd..58f2cc0 100644
+--- a/engine/include/strata/core/conversation_spill.hpp
++++ b/engine/include/strata/core/conversation_spill.hpp
+@@ -321,7 +321,52 @@ public:
+     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
+     /// lock, under a budget reserved for it.
+     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+-        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
++        return put_as(image, 0, [&](const std::string& path, size_t& written, std::string& e) {
++            return session_file_write(path, image, id, written, e);
++        }, id, error, serial_out);
++    }
++    /// The same without a host copy of the K/V: `meta` is everything else (its kv empty), `kv` the layers read straight from where
++    /// they live.  The caller keeps the session still until this returns.
++    bool put_streamed(const SavedConversation& meta, const std::vector<SessionKvSource>& kv, const SessionFileIdentity& id,
++                      const SessionWriteOptions& options, std::string& error, uint64_t* serial_out = nullptr) {
++        uint64_t kv_bytes = 0;
++        for (const auto& k : kv) for (const size_t n : k.sizes) kv_bytes += n;
++        return put_as(meta, kv_bytes, [&](const std::string& path, size_t& written, std::string& e) {
++            return session_file_write(path, meta, kv, id, written, e, options);
++        }, id, error, serial_out);
++    }
++    /// Reads entry `serial` with its K/V going straight to `targets` (session_file_read_into); `meta` gets the rest.  The entry
++    /// stays listed (a put of the same conversation grown replaces it) unless it does not read back.  `written`: some target was
++    /// touched.
++    bool read_into(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, const SessionKvTargets& targets,
++                   SavedConversation& meta, bool& written, std::string& error) {
++        std::filesystem::path f;
++        written = false;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            const size_t i = index_locked(serial);
++            if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
++            entries_[i].used = ++tick_;
++            f = entries_[i].file;
++            if (ns_.persistent()) {
++                std::error_code ec;
++                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
++            }
++        }
++        size_t read = 0;
++        SessionStatus st;
++        const bool ok = session_file_read_into(f.string(), id, meta, targets, written, read, error, limits, &st);
++        if (!ok && st.error != SessionError::memory) drop_serial(serial);   // (short of RAM now: the file itself is good)
++        return ok;
++    }
++    /// While set, no put deletes entry `serial` (0: none): the next request's conversation, while the outgoing one is written.
++    void guard(uint64_t serial) { std::lock_guard<std::mutex> lk(mu_); guarded_ = serial; }
++
++private:
++    template <class Write>
++    bool put_as(const SavedConversation& image, uint64_t kv_bytes, const Write& write, const SessionFileIdentity& id,
++                std::string& error, uint64_t* serial_out) {
++        const uint64_t need = (uint64_t) image.bytes() + kv_bytes + (uint64_t(1) << 20);   // the payload and the file's own tables
+         uint64_t serial = 0;
+         std::filesystem::path f;
+         {
+@@ -332,14 +377,16 @@ public:
+                 if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
+                 size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
+                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
+-                    if (superseded_by(entries_[i], image)) victim = i;
+-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
++                    if (superseded_by(entries_[i], image) && entries_[i].serial != guarded_) victim = i;
++                if (victim == SIZE_MAX) victim = lru_locked();
++                if (victim == SIZE_MAX) { error = "no room in the SSD tier beside the conversation being read"; return false; }
++                drop_locked(victim);
+             }
+             serial = next_serial_++;
+             f = ns_.file_for(serial);
+         }
+         size_t written = 0;
+-        const bool ok = session_file_write(f.string(), image, id, written, error);
++        const bool ok = write(f.string(), written, error);
+         if (!ok) {
+             std::error_code ec;
+             std::filesystem::remove(f, ec);
+@@ -367,13 +414,43 @@ public:
+         e.used = ++tick_;
+         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
+         for (size_t i = entries_.size(); i-- > 0;)
+-            if (superseded_by(entries_[i], image)) drop_locked(i);
++            if (entries_[i].serial != guarded_ && superseded_by(entries_[i], image)) drop_locked(i);
+         entries_.push_back(std::move(e));
+-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
++        while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate)
++            const size_t victim = lru_locked();
++            if (victim == SIZE_MAX) break;
++            drop_locked(victim);
++        }
+         if (serial_out) *serial_out = serial;
+         return true;
+     }
+ 
++public:
++    /// The RAM tier's rule for a conversation a turn back (ConversationCache::drop_superseded) on this tier: an entry whose deepest
++    /// checkpoint `image` holds too has nothing `image` does not, apart from the tail this conversation rewrote.  Entry `keep`
++    /// (the one just written) and the guarded one stay.  Returns the token counts of the deleted entries.
++    std::vector<size_t> drop_rewritten(const SavedConversation& image, uint64_t keep) {
++        auto same = [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) { return a.ids == b.ids && a.imgs == b.imgs; };
++        std::lock_guard<std::mutex> lk(mu_);
++        std::vector<size_t> out;
++        for (size_t i = entries_.size(); i-- > 0;) {
++            const Entry& e = entries_[i];
++            if (e.serial == keep || e.serial == guarded_ || e.cvec != image.cvec) continue;
++#ifdef STRATA_WITH_LOOP
++            if (e.loop_key != image.loop_key) continue;
++#endif
++            const ConversationCheckpoint* deepest = nullptr;
++            for (const auto& c : e.checkpoints) if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
++            if (!deepest || deepest->ids.empty()) continue;
++            bool held = same(*deepest, image.live);
++            for (const auto& c : image.checkpoints) held = held || same(*deepest, c);
++            if (!held) continue;
++            out.push_back(e.live.ids.size());
++            drop_locked(i);
++        }
++        return out;
++    }
++
+     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
+     /// checkpoint, same pictures, same steering; ties prefer the newest.  Reach it by `serial` (find / take_serial).
+     template <class Token>
+@@ -498,10 +575,10 @@ private:
+     }
+     bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
+     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
+-    size_t lru_locked() const {
+-        size_t b = 0;
+-        for (size_t i = 1; i < entries_.size(); ++i)
+-            if (entries_[i].used < entries_[b].used) b = i;
++    size_t lru_locked() const {   // SIZE_MAX: only the guarded entry is left
++        size_t b = SIZE_MAX;
++        for (size_t i = 0; i < entries_.size(); ++i)
++            if (entries_[i].serial != guarded_ && (b == SIZE_MAX || entries_[i].used < entries_[b].used)) b = i;
+         return b;
+     }
+     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
+@@ -554,7 +631,10 @@ private:
+         {
+             std::FILE* fp = std::fopen(t.string().c_str(), "wb");
+             if (!fp) return false;
+-            const bool ok = std::fwrite(b.data(), 1, b.size(), fp) == b.size();
++            // the token ids are the conversation: for its owner only, as the session file beside it (0600), before anything is written
++            std::error_code pe;
++            std::filesystem::permissions(t, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, pe);
++            const bool ok = !pe && std::fwrite(b.data(), 1, b.size(), fp) == b.size();
+             if (std::fclose(fp) != 0 || !ok) { std::error_code ec; std::filesystem::remove(t, ec); return false; }
+         }
+         std::error_code ec;
+@@ -650,7 +730,11 @@ private:
+             budget_.used += f.e.bytes;
+             entries_.push_back(std::move(f.e));
+         }
+-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
++        while (budget_.over() && entries_.size() > 1) {   // (the cap is now smaller than what was kept)
++            const size_t victim = lru_locked();
++            if (victim == SIZE_MAX) break;
++            drop_locked(victim);
++        }
+         return entries_.size();
+     }
+     void drop_locked(size_t i) {
+@@ -670,7 +754,7 @@ private:
+     SpillNamespace ns_;
+     SpillBudget budget_;
+     std::vector<Entry> entries_;
+-    uint64_t next_serial_ = 1, tick_ = 0;
++    uint64_t next_serial_ = 1, tick_ = 0, guarded_ = 0;
+ };
+ 
+ /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same
 diff --git a/engine/include/strata/core/expert_source.hpp b/engine/include/strata/core/expert_source.hpp
 index 54a3bdf..b481f9a 100644
 --- a/engine/include/strata/core/expert_source.hpp
@@ -632,6 +890,447 @@ index 661acf4..42223d7 100644
  class Gemm {
  public:
      Gemm() = default;
+diff --git a/engine/src/core/conversation_file.cpp b/engine/src/core/conversation_file.cpp
+index d04154c..b013b71 100644
+--- a/engine/src/core/conversation_file.cpp
++++ b/engine/src/core/conversation_file.cpp
+@@ -602,6 +602,14 @@ public:
+         }
+         return true;
+     }
++    // the next bytes, at most `n` of them, in the block itself (no copy); nullptr on a read error or at the end
++    const uint8_t* take(size_t& n) {
++        if (at_ == have_ && !fill()) return nullptr;
++        n = std::min(n, have_ - at_);
++        const uint8_t* p = buf_.get() + at_;
++        at_ += n;
++        return p;
++    }
+     std::optional<Ticker> progress;
+     uint64_t expected = 0;
+ private:
+@@ -725,6 +733,8 @@ struct In {
+     const SessionReadLimits& limits;
+     SessionError kind = SessionError::invalid;
+     size_t kv_layer = 0;
++    const SessionKvTargets* targets = nullptr;   // session_file_read_into: where the K/V goes instead of into the image
++    bool* written = nullptr;
+     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
+     bool raw(void* p, size_t c) {
+         if (c > left) return fail("payload ends early");
+@@ -758,8 +768,61 @@ struct In {
+         b.resize((size_t) n);
+         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
+     }
++    // one K/V part from the read block to its target
++    bool stream(const SessionKvTarget& t, size_t part) {
++        uint64_t n = 0;
++        if (!count(n, 1)) return false;
++        if (n != t.sizes[part]) return fail("K/V part of another size than this session's");
++        for (uint64_t at = 0; at < n;) {
++            size_t c = (size_t) std::min<uint64_t>(n - at, kBlock);
++            const uint8_t* p = f->take(c);
++            if (p == nullptr) { kind = f->kind(); return fail("read error: " + f->error()); }
++            hash.update(p, c);
++            if (at < t.take[part]) {
++                *written = true;
++                if (!t.write(part, (size_t) at, p, (size_t) std::min<uint64_t>(c, t.take[part] - at))) {
++                    kind = SessionError::io;
++                    return fail("K/V target write" + (t.error ? ": " + t.error() : std::string()));
++                }
++            }
++            at += c;
++            left -= c;
++        }
++        return true;
++    }
+ };
+ 
++// the K/V section of a file read by session_file_read_into: every size is checked against the bytes left before the first
++// write, so a file of another shape changes nothing
++bool stream_kv(In& in, const SavedConversation& s, uint64_t layers) {
++    std::vector<SessionKvTarget> targets;
++    std::string why;
++    if (!(*in.targets)(s, targets, why)) return in.fail(why.empty() ? std::string("refused by this session") : why);
++    if (targets.size() != layers) return in.fail("another number of K/V layers than this session's");
++    uint64_t want = 0;
++    for (const auto& t : targets) {
++        if (!t.write) return in.fail("K/V target without a writer");
++        want += (7 + 5) * 8;
++        for (size_t part = 0; part < 5; ++part) {
++            if (t.take[part] > t.sizes[part]) return in.fail("K/V target takes more than the part holds");
++            if (t.sizes[part] > in.left) return in.fail("payload ends early");
++            want += t.sizes[part];
++            if (want > in.left) return in.fail("payload ends early");
++        }
++    }
++    if (in.left - want != 0 && in.left - want != 16) return in.fail("K/V of another size than this session's");
++    for (const auto& t : targets) {
++        const std::array<int64_t, 7> have = {int64_t(t.format), t.cells, t.heads, t.head_dim, t.page_size, t.pooled_rows, t.idx_dim};
++        for (const int64_t h : have) {
++            int64_t v = 0;
++            if (!in.i64(v)) return false;
++            if (v != h) return in.fail("incompatible K/V geometry");
++        }
++        for (size_t part = 0; part < 5; ++part) if (!in.stream(t, part)) return false;
++    }
++    return true;
++}
++
+ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
+     if (!in.vec(c.ids, in.limits.max_tokens)) return false;
+     uint64_t n = 0;
+@@ -790,7 +853,8 @@ bool get_payload(In& in, SavedConversation& s) {
+     s.checkpoints.resize((size_t) n);
+     for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
+     if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
+-    s.kv.resize((size_t) n);
++    if (in.targets) { if (!stream_kv(in, s, n)) return false; }
++    else s.kv.resize((size_t) n);
+     for (auto& k : s.kv) {
+         in.kv_layer = (size_t) (&k - s.kv.data());
+         int64_t format = 0;
+@@ -1247,7 +1311,8 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
+ 
+ namespace {
+ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
+-               size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
++               size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st,
++               const SessionKvTargets* targets = nullptr, bool* written = nullptr) {
+     error.clear();
+     st = {};
+     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
+@@ -1298,6 +1363,8 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
+     }
+     SavedConversation parsed;
+     In in{&f, SessionHasher(0), payload, error, limits};
++    in.targets = targets;
++    in.written = written;
+     if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
+     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
+     uint8_t t[kTrailer];
+@@ -1328,4 +1395,21 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
+     return ok;
+ }
+ 
++bool session_file_read_into(const std::string& path, const SessionFileIdentity& id, SavedConversation& meta,
++                            const SessionKvTargets& targets, bool& written, size_t& bytes, std::string& error,
++                            const SessionReadLimits& limits, SessionStatus* status) {
++    SessionStatus st;
++    bool ok = false;
++    written = false;
++    try {
++        ok = read_impl(path, id, meta, bytes, error, limits, st, &targets, &written);
++    } catch (const std::bad_alloc&) {
++        error = "session file: out of memory while reading " + path;
++        st.error = SessionError::memory;
++        ok = false;
++    }
++    if (status) *status = st;
++    return ok;
++}
++
+ } // namespace strata::core
+diff --git a/engine/src/core/conversation_file_test.cpp b/engine/src/core/conversation_file_test.cpp
+index f6ec477..7bdcb92 100644
+--- a/engine/src/core/conversation_file_test.cpp
++++ b/engine/src/core/conversation_file_test.cpp
+@@ -819,6 +819,105 @@ int main() {
+     }
+ #endif
+ 
++    // the K/V streamed both ways: written from sources, read into targets, never held in the image
++    {
++        const fs::path streamed = dir / "streamed.bin";
++        SavedConversation meta = original;
++        meta.kv.clear();
++        std::vector<SessionKvSource> sources;
++        auto parts = [](const ConversationKv& k) { return std::array<const ConversationBuffer*, 5>{&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled}; };
++        for (const auto& k : original.kv) {
++            SessionKvSource s;
++            s.format = k.format; s.cells = k.cells; s.heads = k.heads; s.head_dim = k.head_dim; s.page_size = k.page_size;
++            s.pooled_rows = k.pooled_rows; s.idx_dim = k.idx_dim;
++            for (size_t i = 0; i < 5; ++i) s.sizes[i] = parts(k)[i]->size();
++            s.read = [&k, parts](size_t part, size_t at, void* d, size_t n) { return parts(k)[part]->read(d, at, n); };
++            sources.push_back(s);
++        }
++        check(session_file_write(streamed.string(), meta, sources, id, written, error) && slurp(streamed) == image, "streamed write: the same file");
++        struct Pool { std::array<std::vector<uint8_t>, 5> p; };
++        std::vector<Pool> pools;
++        int calls = 0, fail_at = 0;
++        bool refuse = false;
++        size_t shorter = 0;   // of a part's bytes, how many are left out at the end
++        SessionKvTargets targets = [&](const SavedConversation& m, std::vector<SessionKvTarget>& t, std::string& why) {
++            check(m.kv.empty() && same_checkpoint(m.live, original.live) && m.checkpoints.size() == original.checkpoints.size(),
++                  "the targets are asked with everything but the K/V");
++            if (refuse) { why = "not now"; return false; }
++            pools.assign(original.kv.size(), {});
++            for (size_t j = 0; j < original.kv.size(); ++j) {
++                const auto& k = original.kv[j];
++                SessionKvTarget x;
++                x.format = k.format; x.cells = k.cells; x.heads = k.heads; x.head_dim = k.head_dim; x.page_size = k.page_size;
++                x.pooled_rows = k.pooled_rows; x.idx_dim = k.idx_dim;
++                for (size_t i = 0; i < 5; ++i) {
++                    x.sizes[i] = parts(k)[i]->size();
++                    x.take[i] = x.sizes[i] - std::min(shorter, x.sizes[i]);
++                    pools[j].p[i].assign(x.sizes[i], 0xEE);
++                }
++                x.write = [&pools, &calls, &fail_at, j](size_t part, size_t at, const void* s, size_t n) {
++                    if (++calls == fail_at) return false;
++                    std::memcpy(pools[j].p[part].data() + at, s, n);
++                    return true;
++                };
++                t.push_back(x);
++            }
++            return true;
++        };
++        auto landed = [&] {
++            for (size_t j = 0; j < pools.size(); ++j)
++                for (size_t i = 0; i < 5; ++i) {
++                    std::vector<uint8_t> want(parts(original.kv[j])[i]->size());
++                    parts(original.kv[j])[i]->read(want.data(), 0, want.size());
++                    for (size_t b = want.size() - std::min(shorter, want.size()); b < want.size(); ++b) want[b] = 0xEE;
++                    if (pools[j].p[i] != want) return false;
++                }
++            return true;
++        };
++        SavedConversation got;
++        bool touched = false;
++        check(session_file_read_into(streamed.string(), id, got, targets, touched, written, error) && touched && landed() &&
++              got.kv.empty() && got.checkpoints.size() == 2 && same_checkpoint(got.checkpoints[1], original.checkpoints[1]) &&
++              written == image.size(), "streamed read: every byte where it belongs");
++        shorter = 333;
++        check(session_file_read_into(streamed.string(), id, got, targets, touched, written, error) && landed(), "a prefix: the rest is not written");
++        shorter = 0;
++        SavedConversation untouched;
++        refuse = true;
++        check(!session_file_read_into(streamed.string(), id, untouched, targets, touched, written, error) && !touched &&
++              error.find("not now") != std::string::npos, "refused by the session: nothing written");
++        refuse = false;
++        calls = 0; fail_at = 3;
++        check(!session_file_read_into(streamed.string(), id, untouched, targets, touched, written, error) && touched, "a failed target write is reported as touched");
++        fail_at = 0;
++        check(!session_file_read_into(streamed.string(), {id.model + 1, id.config}, untouched, targets, touched, written, error) && !touched, "another model: nothing written");
++        SessionKvTargets wrong = [&](const SavedConversation& m, std::vector<SessionKvTarget>& t, std::string& why) {
++            if (!targets(m, t, why)) return false;
++            t[1].sizes[0] += 64;
++            return true;
++        };
++        check(!session_file_read_into(streamed.string(), id, untouched, wrong, touched, written, error) && !touched, "another K/V size: nothing written");
++        SessionKvTargets fewer = [&](const SavedConversation& m, std::vector<SessionKvTarget>& t, std::string& why) {
++            if (!targets(m, t, why)) return false;
++            t.pop_back();
++            return true;
++        };
++        check(!session_file_read_into(streamed.string(), id, untouched, fewer, touched, written, error) && !touched, "another layer count: nothing written");
++        std::vector<char> bad = image;
++        bad[bad.size() - 5000] ^= 1;   // in the last layer's K/V
++        spit(dir / "flipped.bin", bad);
++        check(!session_file_read_into((dir / "flipped.bin").string(), id, untouched, targets, touched, written, error) && touched, "a flipped K/V byte is found, after the writes");
++        bad = image;
++        bad.resize(bad.size() - 4096);
++        spit(dir / "short.bin", bad);
++        check(!session_file_read_into((dir / "short.bin").string(), id, untouched, targets, touched, written, error) && !touched, "a cut file: nothing written");
++        SessionReadLimits none_free;
++        none_free.admit = [](uint64_t, std::string& w) { w = "no RAM"; return false; };
++        SessionStatus st;
++        check(!session_file_read_into(streamed.string(), id, untouched, targets, touched, written, error, none_free, &st) && !touched &&
++              st.error == SessionError::memory && untouched.live.ids.empty(), "no RAM: nothing written, the image unchanged");
++    }
++
+     fs::remove_all(dir);
+     std::printf("conversation_file_test: %d checks passed\n", checks);
+     return 0;
+diff --git a/engine/src/core/conversation_snapshot.cpp b/engine/src/core/conversation_snapshot.cpp
+index cb79883..333fdc8 100644
+--- a/engine/src/core/conversation_snapshot.cpp
++++ b/engine/src/core/conversation_snapshot.cpp
+@@ -1102,6 +1102,36 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
+     return true;
+ }
+ 
++bool conversation_kv_target(SessionKvTarget& out, const QsaState& st, const ModelGeometry& g,
++                            int64_t captured, int64_t upto, bool index, std::string& error) {
++    if (upto < 0 || upto > captured) { error = "conversation snapshot: prefix beyond the captured K/V"; return false; }
++    if (st.shared_kv) { error = "conversation snapshot: a shared K/V pool is not restored from a stream"; return false; }
++    Layout whole{}, l{};
++    if (!layout(st, g, captured, index, whole, error) || !layout(st, g, upto, index, l, error) ||
++        !valid(st, l, upto, error)) return false;
++    SessionKvTarget t;
++    t.format = whole.format; t.cells = whole.cells; t.heads = g.n_head_kv; t.head_dim = g.head_dim;
++    t.page_size = whole.page_size; t.pooled_rows = whole.pooled_rows; t.idx_dim = g.idx_key_dim;
++    t.sizes = {whole.data, whole.value_data, whole.scales, whole.value_scales, whole.pooled};
++    t.take = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
++    const auto dst = pools(st);
++    const auto take = t.take;
++    for (size_t i = 0; i < 5; ++i)
++        if (take[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
++    auto why = std::make_shared<std::string>();
++    t.write = [dst, take, why](size_t part, size_t offset, const void* src, size_t n) {
++        if (part >= 5 || offset > take[part] || n > take[part] - offset) { *why = "K/V write out of range"; return false; }
++        return transfer(static_cast<uint8_t*>(dst[part]) + offset, src, n, *why);
++    };
++    t.error = [why] { return *why; };
++    out = std::move(t);
++    return true;
++}
++
++bool conversation_kv_target_done(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
++    return refresh_residency(st, g, upto, error);
++}
++
+ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
+     conversation_park_join();
+diff --git a/engine/src/core/conversation_spill_test.cpp b/engine/src/core/conversation_spill_test.cpp
+index dc43716..4619e26 100644
+--- a/engine/src/core/conversation_spill_test.cpp
++++ b/engine/src/core/conversation_spill_test.cpp
+@@ -6,6 +6,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdio>
++#include <cstring>
+ #include <mutex>
+ #include <thread>
+ #include <cstdlib>
+@@ -79,6 +80,11 @@ int main() {
+             check(s.open(proot, cap, e, &cleaned, &A, &adopted) && s.persistent() && adopted == 0 && cleaned == 1, "persist: model A's start removes B's folder");
+             check(!fs::exists(proot / spill_detail::persist_name(B.model)) && s.dir().filename() == spill_detail::persist_name(A.model), "persist: B's folder gone, A's is fp-<hex>");
+             check(s.put(img({1, 2, 3, 4}, 7), A, e) && s.put(img({10, 11}, 8), A, e) && s.put(img({20, 21}, 9), A, e) && s.size() == 3, "persist: three entries written");
++#ifndef _WIN32
++            for (const auto& f : fs::directory_iterator(s.dir()))   // the index holds the token ids: private as the session file is
++                if (f.path().extension() == ".meta" || f.path().extension() == ".session")
++                    check((f.status().permissions() & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none, "persist: a file others can open");
++#endif
+             ConversationSpill other;   // a second live engine of the same model: falls back to its own per-process folder
+             check(other.open(proot, cap, e, nullptr, &A, &adopted) && !other.persistent() && adopted == 0 && other.dir() != s.dir(), "persist: a second engine of the model gets its own folder");
+             other.close();
+@@ -412,6 +418,77 @@ int main() {
+         }
+         sp.close();
+     }
++    {   // streamed entries (STRATA_SPILL_DIRECT): written from sources, read into targets, listed until a grown one replaces them
++        const SessionFileIdentity id{7, 9};
++        ConversationSpill sp;
++        std::string err;
++        check(sp.open(root, uint64_t(16) << 20, err), "a tier for streamed entries");
++        const size_t kv_n = size_t(3) << 20;
++        auto ck = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); c.gdn.assign(1000, 5); return c; };
++        auto meta = [&](std::vector<int32_t> ids, std::vector<std::vector<int32_t>> cks) {
++            SavedConversation s;
++            s.live = ck(std::move(ids));
++            for (auto& c : cks) s.checkpoints.push_back(ck(std::move(c)));
++            return s;
++        };
++        auto source = [&](uint8_t fill) {
++            SessionKvSource s;
++            s.sizes[0] = kv_n;
++            s.read = [fill](size_t, size_t, void* d, size_t n) { std::memset(d, fill, n); return true; };
++            return std::vector<SessionKvSource>{s};
++        };
++        std::vector<uint8_t> pool(kv_n);
++        const SessionKvTargets into = [&](const SavedConversation&, std::vector<SessionKvTarget>& t, std::string&) {
++            SessionKvTarget x;
++            x.sizes[0] = x.take[0] = kv_n;
++            x.write = [&](size_t, size_t at, const void* s, size_t n) { std::memcpy(pool.data() + at, s, n); return true; };
++            t.push_back(x);
++            return true;
++        };
++        uint64_t a = 0, b2 = 0, c = 0, d = 0, e = 0, f = 0;
++        check(sp.put_streamed(meta({1, 2, 3, 4}, {{1, 2}, {1, 2, 3}}), source(11), id, {}, err, &a), "A written");
++        check(sp.put_streamed(meta({5, 6, 7}, {{5, 6}}), source(22), id, {}, err, &b2), "B written");
++        check(sp.find(a)->bytes > kv_n && sp.bytes() > 2 * kv_n, "the K/V counts in an entry's size and in the budget");
++        SavedConversation got;
++        bool touched = false;
++        check(sp.read_into(a, id, {}, into, got, touched, err) && touched && pool == std::vector<uint8_t>(kv_n, 11) &&
++              got.live.ids.size() == 4 && got.checkpoints.size() == 2 && sp.size() == 2, "A read back, and still listed");
++        // the reply was sent back without its reasoning: A's tail is rewritten after its deepest checkpoint
++        const SavedConversation grown = meta({1, 2, 3, 9, 9, 9}, {{1, 2, 3}, {1, 2, 3, 9}});
++        check(sp.put_streamed(grown, source(33), id, {}, err, &c) && sp.size() == 3, "A grown, its tail rewritten: written beside A");
++        check(sp.drop_rewritten(grown, c) == std::vector<size_t>{4} && !sp.find(a) && sp.find(b2) && sp.find(c), "then the old A goes, B stays");
++        // a plain extension replaces its prefix by itself
++        check(sp.put_streamed(meta({5, 6, 7, 8}, {{5, 6}}), source(44), id, {}, err, &d) && !sp.find(b2) && sp.size() == 2, "B extended: the old B is gone");
++        // the entry about to be read is kept, whatever the write that comes before it would delete
++        sp.guard(c);
++        const SavedConversation more = meta({1, 2, 3, 9, 9, 9, 1}, {{1, 2, 3, 9}});
++        check(sp.put_streamed(more, source(55), id, {}, err, &e) && sp.drop_rewritten(more, e).empty() && sp.find(c), "a guarded entry is not superseded");
++        check(sp.put_streamed(meta({8, 8}, {}), source(66), id, {}, err, &f) && sp.put_streamed(meta({9, 8}, {}), source(66), id, {}, err) &&
++              sp.put_streamed(meta({10, 8}, {}), source(66), id, {}, err) && sp.find(c) && !sp.find(d), "over the budget: the oldest goes, never the guarded one");
++        sp.guard(0);
++        // a failed write leaves nothing and counts nothing
++        const uint64_t before = sp.bytes();
++        const size_t listed = sp.size();
++        auto broken = source(1);
++        broken[0].read = [](size_t, size_t, void*, size_t) { return false; };
++        check(!sp.put_streamed(meta({20, 21}, {}), broken, id, {}, err) && sp.budget().reserved == 0 && sp.bytes() <= before && sp.size() <= listed, "a failed source: no entry, no reservation");
++        // a damaged file is found, reported as touched, and not tried again; short of RAM the entry stays
++        check(!sp.find(c), "(the failed write had made room: the oldest entry went)");
++        check(sp.put_streamed(more, source(77), id, {}, err, &c), "one more entry");
++        SessionReadLimits tight;
++        tight.admit = [](uint64_t, std::string& w) { w = "no RAM"; return false; };
++        check(!sp.read_into(c, id, tight, into, got, touched, err) && !touched && sp.find(c), "no RAM now: the entry stays");
++        const fs::path file = sp.find(c)->file;
++        {
++            std::fstream io(file, std::ios::in | std::ios::out | std::ios::binary);
++            io.seekp((std::streamoff) (size_t(2) << 20));
++            io.put('?');
++        }
++        check(!sp.read_into(c, id, {}, into, got, touched, err) && touched && !sp.find(c) && !fs::exists(file), "a damaged file: refused, deleted");
++        const fs::path folder = sp.dir();
++        sp.close();
++        check(!fs::exists(folder), "closed: nothing stays on the disk");
++    }
+     fs::remove_all(root, ec);
+     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
+     return failures == 0 ? 0 : 1;
+diff --git a/engine/src/core/conversation_state.cpp b/engine/src/core/conversation_state.cpp
+index d672779..dd7764a 100644
+--- a/engine/src/core/conversation_state.cpp
++++ b/engine/src/core/conversation_state.cpp
+@@ -758,6 +758,42 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
+     return true;
+ }
+ 
++bool conversation_snapshot_targets(std::vector<SessionKvTarget>& targets, const SavedConversation& meta, int64_t upto,
++                                   const SessionState& ss, const ModelGeometry& g, const QsaState* draft, std::string& error) {
++    if (!meta.stage_images.empty() || !meta.live.stage_parts.empty() || !meta.kv.empty())
++        return fail(error, "not a single session's running state");
++    if (meta.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
++    if (meta.layer_lo != ss.layer_lo || meta.layer_hi != ss.layer_hi)
++        return fail(error, "snapshot from another session layer range");
++#ifdef STRATA_WITH_LOOP
++    const ConversationView view{meta.live.ids, meta.live.imgs, meta.checkpoints, meta.cvec, meta.loop_key};
++#else
++    const ConversationView view{meta.live.ids, meta.live.imgs, meta.checkpoints, meta.cvec};
++#endif
++    if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(meta.live, ss, g, error)) return false;
++    const int64_t captured = (int64_t) meta.live.ids.size();
++    if (upto < 1 || upto > captured) return fail(error, "the wanted prefix is not inside the saved conversation");
++    if (!sync(error)) return false;
++    const size_t layers = owned_qsa(ss);
++    std::vector<SessionKvTarget> out(layers + (draft ? 1 : 0));
++    for (size_t j = 0; j < layers; ++j)
++        if (!conversation_kv_target(out[j], owned(ss, j), g, captured, upto, true, error)) return false;
++    if (draft && !conversation_kv_target(out.back(), *draft, g, captured, upto, false, error)) return false;
++    targets = std::move(out);
++    return true;
++}
++
++bool conversation_snapshot_targets_finish(const SavedConversation& meta, int64_t upto, bool running_state,
++                                          SessionState& ss, const ModelGeometry& g, const QsaState* draft,
++                                          std::string& error) {
++    if (running_state && upto != (int64_t) meta.live.ids.size())
++        return fail(error, "the running state belongs to the whole conversation");
++    for (size_t j = 0; j < owned_qsa(ss); ++j)
++        if (!conversation_kv_target_done(owned(ss, j), g, upto, error)) return false;
++    if (draft && !conversation_kv_target_done(*draft, g, upto, error)) return false;
++    return !running_state || conversation_checkpoint_restore(meta.live, ss, g, error);
++}
++
+ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& ss, const ModelGeometry& g,
+                                       const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
+                                       std::string& error) {
 diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
 index 3ddb5ed..61588d8 100644
 --- a/engine/src/core/expert_source.cpp
@@ -2823,7 +3522,7 @@ index 3336a49..dba660e 100644
  }
  }  // namespace strata::core
 diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
-index ffca5c0..cb56c4f 100644
+index ffca5c0..7f35a83 100644
 --- a/engine/src/kernels/cuda/iq_kernels.cu
 +++ b/engine/src/kernels/cuda/iq_kernels.cu
 @@ -6322,6 +6322,29 @@ __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, siz
@@ -2856,6 +3555,57 @@ index ffca5c0..cb56c4f 100644
  void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                     float* out, void* stream) {
      if (n_tok <= 0) return;
+@@ -9343,6 +9366,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+ #endif
+                 default: break;
+             }
++#if !defined(STRATA_PS5_SLIM)   // PS5: the R9700 / Strix Halo gate-up variants (36 of the fused kernel, ~13 MiB) are not compiled
+         } else if (strata::core::kqp_amd_dec() && L.n_embd == 2048 &&
+                    (L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23 || L.gu_type == 42)) {
+         // KQP AMD bit-exact 2-3 CTA/CU LNT=8 dual-row 16-lane sub-warp GU + 0-ULP INT8 WMMA for hot buckets (cnt >= min_cnt).
+@@ -9438,6 +9462,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+             case 22: native_gu_fused_kernel<22, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+             default: break;
+         }
++#endif  // !STRATA_PS5_SLIM
+         } else if (strata::core::rdna23_active() || strata::core::r9700_q4_active()) {
+         switch (L.gu_type) {
+             case 8:  native_gu_fused_kernel<8, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+@@ -9691,8 +9716,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+ #endif
+         } else {
+         const int halo_sub512 = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) ? 1 : 0;
++#if !defined(STRATA_PS5_SLIM)
+         const bool kqp_sub8 = strata::core::kqp_amd_dec() && L.n_ff == 512;
+-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++#else
++        constexpr bool kqp_sub8 = false;   // PS5: the R9700 / Strix Halo down variants are not compiled
++#endif
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_PS5_SLIM)
+         const int raw_min_d = strata::core::kqp_amd_wmma_moe_min();
+         const int wmma_min_d = raw_min_d <= 1 ? 1 : raw_min_d == 2 ? 2 : raw_min_d == 3 ? 3 : raw_min_d <= 4 ? 4 : raw_min_d <= 6 ? 6 : 8;
+         const bool use_wmma_dn = strata::core::kqp_amd_wmma_moe() && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
+@@ -9733,7 +9762,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+             }
+         } else {
+ #endif
++#if !defined(STRATA_PS5_SLIM)
+ #define STRATA_DOWN_LDS_PDL_S8(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, false, LDS_NT, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
++#else
++#define STRATA_DOWN_LDS_PDL_S8(T) STRATA_DOWN_LDS_PDL(T)   // (never taken: kqp_sub8 is false)
++#endif
+         switch (L.d_type) {
+             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
+             case 10: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(10); else STRATA_DOWN_LDS_PDL(10); break;
+@@ -9782,7 +9815,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+             default: if (kqp_sub8 && L.d_type == 42) STRATA_DOWN_LDS_PDL_S8(42); else STRATA_DOWN_LDS_PDL(42); break;
+         }
+ #undef STRATA_DOWN_LDS_PDL_S8
+-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_PS5_SLIM)
+         }
+ #endif
+         }
 diff --git a/engine/src/kernels/cuda/kv_q4.cu b/engine/src/kernels/cuda/kv_q4.cu
 index 4c6c544..7b9be07 100644
 --- a/engine/src/kernels/cuda/kv_q4.cu
@@ -2994,7 +3744,7 @@ index 4c6c544..7b9be07 100644
  }
  
 diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
-index a072a4a..381f4ed 100644
+index a072a4a..8f7e0e1 100644
 --- a/engine/src/kernels/cuda/native_mmvq.cu
 +++ b/engine/src/kernels/cuda/native_mmvq.cu
 @@ -158,6 +158,27 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
@@ -3149,7 +3899,39 @@ index a072a4a..381f4ed 100644
      if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
  #if !defined(__HIPCC__)
      if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
-@@ -3454,6 +3543,9 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
+@@ -3230,11 +3319,18 @@ int il_pf_for(int type, int ncols, int n_out, int* rows) {
+     *rows = t & 15;
+     return t >> 4;
+ }
++// PS5 (STRATA_PS5_SLIM): the interleaved kernels are not compiled (~500 variants, 15 MiB of code held twice in RAM);
++// il_arch_ok() is false there, so every caller takes native_mmvq, whose output is the same.
++#if defined(STRATA_PS5_SLIM)
++constexpr bool kIlBuilt = false;
++#else
++constexpr bool kIlBuilt = true;
++#endif
+ // one (type, columns, rows) launch: today's kernel, or the variant il_pf_for names for a type that has them
+ template <typename I, int NC, int R, int NOUT = NC>
+ void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq, const float* xd, float* y, int n_in, int n_out,
+                    cudaStream_t s, int pf) {
+-    if constexpr (I::HAS_PF && NOUT == NC) {
++    if constexpr (kIlBuilt && I::HAS_PF && NOUT == NC) {
+         switch (pf) {
+         case 6: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, false><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
+         case 2: native_mmvq_il_pf_kernel<I, NC, R, 2, 4, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
+@@ -3244,7 +3340,10 @@ void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq
+         default: break;
+         }
+     }
+-    native_mmvq_il_kernel<I, NC, R, NOUT><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out);
++    if constexpr (kIlBuilt)
++        native_mmvq_il_kernel<I, NC, R, NOUT><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out);
++    else
++        throw std::logic_error("native_mmvq_il: not compiled (STRATA_PS5_SLIM)");
+ }
+ 
+ // STRATA_IL_PAD (bit 0: IQ4_XS 5 columns as 6; default on, 0 off): bitwise, see native_mmvq_il_kernel
+@@ -3454,6 +3553,9 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
      validate_pointer(y);
      validate_stream(stream);
      STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
@@ -3159,7 +3941,7 @@ index a072a4a..381f4ed 100644
      if (ncols > 1) {
          launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
          launch_check();
-@@ -4510,6 +4602,9 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
+@@ -4510,6 +4612,9 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
      validate_stream(stream);
      if (rdna_kq_mmvq(13, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
      STRATA_WAVE_MMVQ(Q5KTraits)
@@ -3169,7 +3951,7 @@ index a072a4a..381f4ed 100644
      if (ncols > 1) {
          launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
          launch_check();
-@@ -4717,6 +4812,9 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
+@@ -4717,6 +4822,9 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
      validate_stream(stream);
      if (rdna_kq_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
      STRATA_WAVE_MMVQ(IQ4XSTraits)
@@ -3179,7 +3961,7 @@ index a072a4a..381f4ed 100644
      if (ncols > 1) {
          launch_multi<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
          launch_check();
-@@ -4758,6 +4856,9 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
+@@ -4758,6 +4866,9 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
      validate_stream(stream);
      if (rdna_kq_mmvq(12, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
      STRATA_WAVE_MMVQ(Q4KTraits)
@@ -3189,7 +3971,7 @@ index a072a4a..381f4ed 100644
      if (ncols > 1) {
          launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
          launch_check();
-@@ -4803,6 +4904,9 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
+@@ -4803,6 +4914,9 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
      validate_stream(stream);
      if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
      STRATA_WAVE_MMVQ(Q6KTraits)
@@ -3199,6 +3981,15 @@ index a072a4a..381f4ed 100644
      if (ncols > 1) {
          launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
          launch_check();
+@@ -5663,7 +5777,7 @@ bool il_arch_ok() {
+ #if defined(__HIPCC__)
+     static const bool opt = [] {
+         const char* v = std::getenv("STRATA_HIP_MMVQ_IL");
+-        return v != nullptr && std::atoi(v) != 0;
++        return kIlBuilt && v != nullptr && std::atoi(v) != 0;
+     }();
+     if (!opt) return false;
+     static int ok[16] = {};
 diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
 index 0ed741b..c33ce03 100644
 --- a/engine/src/kernels/cuda/qsa_decode_attn.cu
@@ -4980,7 +5771,7 @@ index 0000000..d3496f6
 +    return all_same ? 0 : 1;
 +}
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 18a3684..4d3bb73 100644
+index 18a3684..cdfec77 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -22,6 +22,7 @@
@@ -4999,7 +5790,21 @@ index 18a3684..4d3bb73 100644
  #include "strata/kernels/kv_fp8.hpp"
  #include "strata/kernels/qsa.hpp"
  #include "strata/core/native_head.hpp"
-@@ -2418,6 +2420,8 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
+@@ -779,6 +781,13 @@ long long park_segpool_env_mib() {
+     }();
+     return mib;
+ }
++// STRATA_SPILL_DIRECT=1 (read once; off by default): the conversation cache lives on the SSD tier only, its K/V streamed between the
++// GPU and the file (the serve loop, park_direct).  Nothing is parked in RAM, so no park pool is made for it either: at the usual
++// sizes they would hold 1.3 GiB for nothing, which on a one-pool machine is taken from the experts kept in RAM.
++bool spill_direct_env() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_SPILL_DIRECT"); return v != nullptr && v[0] == '1'; }();
++    return on;
++}
+ // STRATA_CKPT_THREADS=1 (read once; off by default): a layer split's checkpoint saves every stage's part at once, the
+ // first on the calling thread and each later stage's on a thread of its own device (kept for the process: the copies'
+ // private streams are per thread), instead of one stage after the other.  Each part is the same copy of the same state
+@@ -2418,6 +2427,8 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
      }
  #if defined(_WIN32)
      if (want_stacks) stall_stacks::print(f);
@@ -5008,7 +5813,7 @@ index 18a3684..4d3bb73 100644
  #endif
      int64_t pause_before = -1;   // the GPU pause counter at the first pass, for the change over the 2 s
      for (int pass = 0; pass < 2; ++pass) {
-@@ -5789,10 +5793,21 @@ int main(int argc, char** argv) {
+@@ -5789,10 +5800,21 @@ int main(int argc, char** argv) {
          return 2;
      }
      if (o.kv == "q4") o.kv = "q4_0";
@@ -5031,7 +5836,7 @@ index 18a3684..4d3bb73 100644
          return 2;
      }
      strata::kernels::kv_set_fp8(o.kv == "fp8");
-@@ -6658,6 +6673,18 @@ int main(int argc, char** argv) {
+@@ -6658,6 +6680,18 @@ int main(int argc, char** argv) {
              return 1;
          }
          strata::core::set_native_embed(&native_embed);
@@ -5050,7 +5855,7 @@ index 18a3684..4d3bb73 100644
          std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
                               "%s %s (%.0f MiB, %.1f s)\n",
                       o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
-@@ -8996,8 +9023,12 @@ int main(int argc, char** argv) {
+@@ -8996,8 +9030,12 @@ int main(int argc, char** argv) {
              bool remote = false;
              for (const int r : o.expert_cache_remote) remote = remote || r > 0;
              const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
@@ -5064,7 +5869,7 @@ index 18a3684..4d3bb73 100644
                              strata::core::vmm_available() &&
                              // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                              o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
-@@ -13901,6 +13932,13 @@ int main(int argc, char** argv) {
+@@ -13901,6 +13939,13 @@ int main(int argc, char** argv) {
      // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
      // cells and a longer prompt wrote past them (an illegal memory access).
      auto kvg_start = [&](int64_t top) {
@@ -5078,7 +5883,7 @@ index 18a3684..4d3bb73 100644
  #if defined(STRATA_HAVE_Q4S)
          // #8367: for Q4S (.strata), enforce a safe minimum expert-cache floor (>= 25% of initial slots, at least 128)
          // so elastic KV growth never silently evicts 100% of VRAM experts; STRATA_KV_GROW_FLOOR still overrides.
-@@ -14107,6 +14145,10 @@ int main(int argc, char** argv) {
+@@ -14107,6 +14152,15 @@ int main(int argc, char** argv) {
      };
      // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
      // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
@@ -5086,10 +5891,15 @@ index 18a3684..4d3bb73 100644
 +    // and a K/V trim keeps the two tiers disjoint (kvg_trim); the trim's part also runs beside STRATA_RAM_ADAPT
 +    static const bool ps5_kv_demote = [] { const char* v = std::getenv("STRATA_PS5_KV_DEMOTE"); return v != nullptr && std::atoi(v) != 0; }();
 +    static const bool ps5_ram_follow = ps5_kv_demote || [] { const char* v = std::getenv("STRATA_RAM_ADAPT"); return v != nullptr && std::atoi(v) > 0; }();
++    // PS5 STRATA_PS5_RAM_FOLLOW_CELLS=N (default 0: always): the two switches above work only while the K/V holds N cells or
++    // more.  Following the routing pays off once the K/V has taken many of the GPU cache's slots (160K tokens: +20 %); in a
++    // short chat its copies only cost time (prose: -12 %).  Under N the RAM tier is the start's: the profile's hottest
++    // experts outside the GPU cache; a K/V trim back under N restores that (kvg_trim).
++    static const int64_t ps5_follow_cells = [] { const char* v = std::getenv("STRATA_PS5_RAM_FOLLOW_CELLS"); return v != nullptr ? (int64_t) std::max(0ll, std::atoll(v)) : (int64_t) 0; }();
      auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
          // Lazy streamed host K/V (STRATA_KV_HOST_LAZY=1): pin host steps before any device copy touches them.
          if (strata::core::qsa_kv_host_lazy() &&
-@@ -14125,7 +14167,7 @@ int main(int argc, char** argv) {
+@@ -14125,7 +14179,7 @@ int main(int argc, char** argv) {
              return false;
          }
  #endif
@@ -5098,7 +5908,7 @@ index 18a3684..4d3bb73 100644
          // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
          // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
          if (kvg.from_cache) {
-@@ -14143,6 +14185,75 @@ int main(int argc, char** argv) {
+@@ -14143,6 +14197,75 @@ int main(int argc, char** argv) {
                  return u * 1048576.0f - (float) rank[(size_t) i];
              };
              const auto& lay = strata::kernels::cpu::expert_layout();
@@ -5110,9 +5920,9 @@ index 18a3684..4d3bb73 100644
 +            // tier's exchanges rely on), and installed once its own move is done.  The device is quiet (quiesce), so
 +            // nothing reads the RAM place being replaced.
 +#if defined(STRATA_HAVE_Q4S)
-+            const bool demote_on = ps5_kv_demote && srcp == &src && src.complement_ready() && !lay.sk;   // (experts of one size a layer)
++            const bool demote_on = ps5_kv_demote && target >= ps5_follow_cells && srcp == &src && src.complement_ready() && !lay.sk;   // (experts of one size a layer)
 +#else
-+            const bool demote_on = ps5_kv_demote && srcp == &src && src.complement_ready();
++            const bool demote_on = ps5_kv_demote && target >= ps5_follow_cells && srcp == &src && src.complement_ready();
 +#endif
 +            std::vector<std::vector<std::pair<float, int32_t>>> ram_cold;   // per layer: its RAM residents, hottest first
 +            std::vector<uint8_t> demote_buf;
@@ -5174,7 +5984,7 @@ index 18a3684..4d3bb73 100644
  #if defined(STRATA_HAVE_Q4S)
              int64_t need_from_cache = need;
              if (lay.sk) {
-@@ -14193,6 +14304,10 @@ int main(int argc, char** argv) {
+@@ -14193,6 +14316,10 @@ int main(int argc, char** argv) {
                          vi = cold.back().second;
                          const int32_t vs = host_res[(size_t) vi];
                          nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
@@ -5185,7 +5995,7 @@ index 18a3684..4d3bb73 100644
  #if defined(STRATA_HAVE_Q4S)
                          if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < ob ||
                              cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
-@@ -14208,9 +14323,14 @@ int main(int argc, char** argv) {
+@@ -14208,9 +14335,14 @@ int main(int argc, char** argv) {
                              host_res[(size_t) oi] = vs;
                              host_res[(size_t) vi] = strata::core::kNotResident;
                              ++moved;
@@ -5201,7 +6011,7 @@ index 18a3684..4d3bb73 100644
                      ++kvg.evicted;
                  }
              }
-@@ -14245,6 +14365,11 @@ int main(int argc, char** argv) {
+@@ -14245,6 +14377,11 @@ int main(int argc, char** argv) {
                  return false;
              }
          }
@@ -5213,7 +6023,7 @@ index 18a3684..4d3bb73 100644
          int64_t fresh = 0;
          auto grow_take = [&]() -> strata::core::VmmChunk {
              if (kvg.spare.empty()) { ++fresh; return 0; }   // the cache is at its floor: new memory
-@@ -14261,11 +14386,14 @@ int main(int argc, char** argv) {
+@@ -14261,11 +14398,14 @@ int main(int argc, char** argv) {
          kvg.fresh += fresh;
          kvg.cells = strata::core::qsa_kv_elastic_cells();
          ++kvg.grows;
@@ -5230,7 +6040,15 @@ index 18a3684..4d3bb73 100644
  #if defined(STRATA_HAVE_Q4S)
                       fresh > 0 ? (!strata::kernels::cpu::expert_layout().sk || kvg.lo <= kvg.floor ? " - and new VRAM, the cache being at its floor" : " - from free VRAM") : "");
  #else
-@@ -14295,6 +14423,10 @@ int main(int argc, char** argv) {
+@@ -14286,6 +14426,7 @@ int main(int argc, char** argv) {
+         const int64_t want = std::max<int64_t>(cells, hold);
+         const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
+         if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
++        const bool ps5_followed = ps5_ram_follow && ps5_follow_cells > 0 && kvg.cells >= ps5_follow_cells;
+         strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+         kvg.cells = strata::core::qsa_kv_elastic_cells();
+         strata::core::VmmRange& r = *xcache.vmm_range();
+@@ -14295,6 +14436,10 @@ int main(int argc, char** argv) {
              const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
              int64_t cend = c0, need = (int64_t) kvg.spare.size();
              while (cend < c1 && need > 0) need -= r.mapped(cend++) ? 0 : 1;
@@ -5241,7 +6059,7 @@ index 18a3684..4d3bb73 100644
              if (!r.map_range(c0, cend, [&]() -> strata::core::VmmChunk {
                      if (kvg.spare.empty()) return 0;
                      const strata::core::VmmChunk h = kvg.spare.back();
-@@ -14302,6 +14434,10 @@ int main(int argc, char** argv) {
+@@ -14302,6 +14447,10 @@ int main(int argc, char** argv) {
                      return h;
                  }))
                  std::fprintf(stderr, "strata: the expert cache could not take its VRAM back from the K/V\n");
@@ -5252,7 +6070,7 @@ index 18a3684..4d3bb73 100644
          }
          const int64_t lo0 = kvg.lo;
          while (kvg.lo < kvg.top) {   // a slot whose chunks are all mapped again holds an expert again
-@@ -14355,13 +14491,53 @@ int main(int argc, char** argv) {
+@@ -14355,13 +14504,86 @@ int main(int argc, char** argv) {
          }
          for (const auto& [i, s] : filled) host_res[i] = s;
          kvg.refilled += (int64_t) filled.size();
@@ -5291,6 +6109,39 @@ index 18a3684..4d3bb73 100644
 +                }
 +            }
 +        }
++        // PS5 STRATA_PS5_RAM_FOLLOW_CELLS: back under N cells, the RAM places go back to the experts the profile ranks first
++        // among those the GPU cache does not hold (one read from the file each); nothing follows the routing from here on,
++        // so the last conversation's experts would stay there otherwise
++        int64_t homed = 0;
++        if (ps5_followed && kvg.cells < ps5_follow_cells && srcp == &src && src.complement_ready()) {
++            const auto th = std::chrono::steady_clock::now();
++            std::vector<int32_t> prank(host_res.size(), (int32_t) profile.size());
++            for (size_t r = 0; r < profile.size(); ++r)
++                prank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
++            std::vector<std::pair<int32_t, int32_t>> cand;
++            std::vector<int32_t> ins, outs;
++            for (int64_t l = 0; l < g.n_layers; ++l) {
++                size_t places = 0;
++                cand.clear(); ins.clear(); outs.clear();
++                for (int32_t x = 0; x < (int32_t) g.n_expert; ++x) {
++                    const size_t k = (size_t) l * (size_t) g.n_expert + (size_t) x;
++                    if (host_res[k] >= 0 || src.ps5_part_stashed(l, x)) continue;
++                    cand.emplace_back(prank[k], x);
++                    if (src.has_resident(l, x)) ++places;
++                }
++                std::sort(cand.begin(), cand.end());
++                for (size_t i = 0; i < cand.size(); ++i) {
++                    const bool has = src.has_resident(l, cand[i].second);
++                    if (i < places && !has) ins.push_back(cand[i].second);
++                    else if (i >= places && has) outs.push_back(cand[i].second);
++                }
++                for (size_t i = 0; i < ins.size() && i < outs.size(); ++i)
++                    if (src.replace_resident(l, ins[i], outs[i])) ++homed;
++            }
++            std::fprintf(stderr, "strata PS5: the K/V is back under %lld cells: %lld RAM places returned to the profile's experts in %.0f ms "
++                                 "(STRATA_PS5_RAM_FOLLOW_CELLS)\n", (long long) ps5_follow_cells, (long long) homed,
++                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th).count());
++        }
          // res_put waits for its copy: the next reader can be a verify window (a non-blocking stream) right away
          if (res_put(d_res) != cudaSuccess) return false;
          for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
@@ -5307,7 +6158,7 @@ index 18a3684..4d3bb73 100644
          return true;
      };
      // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
-@@ -14820,6 +14996,15 @@ int main(int argc, char** argv) {
+@@ -14820,6 +15042,15 @@ int main(int argc, char** argv) {
                           (long long) xcache.resident(),
                           o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
                                                                  : "off");
@@ -5323,7 +6174,265 @@ index 18a3684..4d3bb73 100644
          } else if (o.resident_soft) {
              std::fprintf(stderr, "strata generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
                                   "GPU does not hold are read from the model folder through the OS file cache "
-@@ -19513,7 +19698,7 @@ int main(int argc, char** argv) {
+@@ -16900,7 +17131,7 @@ int main(int argc, char** argv) {
+                 park_ckpt_bytes = (size_t) (z.gdn + (ss.ple_hist != nullptr ? z.ple : 0) + layers * ((uint64_t) z.tail + z.dead + z.block_pos));
+             }
+         }
+-        const strata::core::ParkPoolPlan park_plan = strata::core::park_pool_plan(cache_mib_now, park_ckpt_bytes);
++        const strata::core::ParkPoolPlan park_plan = strata::core::park_pool_plan(spill_direct_env() ? 0 : cache_mib_now, park_ckpt_bytes);
+         // the checkpoint pool: on by default in a single-stage serve with a cache (STRATA_CKPT_POOL=0 turns it off), as before when asked for
+         // or when STRATA_SLOT_CKPT_MOVE needs it; the count of ready checkpoints is the plan's unless STRATA_CKPT_POOL_READY says
+ #if defined(STRATA_GPU_METAL)
+@@ -16908,7 +17139,8 @@ int main(int argc, char** argv) {
+ #else
+         constexpr bool ckpt_default_build = true;
+ #endif
+-        const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && park_ckpt_bytes > 0;
++        const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && park_ckpt_bytes > 0 &&
++                                     !spill_direct_env();
+         if (ckpt_default_on) ckpt_pool_ready_default().store(park_plan.ckpt_ready);
+         ckpt_pool.configure(ckpt_pool_env() || slot_ckpt_move_env() || ckpt_default_on, ckpt_pool_cap_env());
+         auto segpool_kick = [&] {
+@@ -17096,13 +17328,24 @@ int main(int argc, char** argv) {
+                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
+             }
+         }
++        // STRATA_SPILL_DIRECT=1 (a machine whose RAM and VRAM are one pool, the PS5): the conversation cache lives on the SSD only.
++        // A park streams the session's K/V from the GPU into the file in 16 MiB blocks, and a restore streams it back, so neither
++        // ever holds a conversation's K/V in host RAM (1.8 GB at 116K tokens, on a machine with about 1 GB free).  The outgoing
++        // conversation is written before the incoming one is read, an entry stays on the disk until its conversation grown is
++        // written, and an entry is read only when that costs less than reading its tokens again.  A single session only.
++        const bool spill_direct = [&] {
++            if (!spill_direct_env() || !spill.enabled()) return false;
++            const bool can = stages.empty() && o.batch == 0 && !ss.shared_kv;
++            std::fprintf(stderr, "strata serve: conversation cache: %s\n", can
++                ? "STRATA_SPILL_DIRECT: conversations go straight between the GPU and the SSD tier, never through RAM"
++                : "STRATA_SPILL_DIRECT needs one GPU and no batch slots; ignored");
++            return can;
++        }();
+         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
+         // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
+         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
+-        auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
+-            if (!spill.enabled() || !img.stage_images.empty()) return false;
+-            const int64_t tokens = (int64_t) img.live.ids.size();
+-            const uint64_t bytes = (uint64_t) img.bytes();
++        auto spill_ready_for = [&](int64_t tokens, uint64_t bytes, const char* why) -> bool {
++            if (!spill.enabled()) return false;
+             {
+                 std::lock_guard<std::mutex> lk(spill_cost_mu);
+                 if (!spill_cost.worth(tokens, bytes)) {
+@@ -17130,6 +17373,9 @@ int main(int argc, char** argv) {
+             }
+             return true;
+         };
++        auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
++            return img.stage_images.empty() && spill_ready_for((int64_t) img.live.ids.size(), (uint64_t) img.bytes(), why);
++        };
+         // Writes one parked conversation to the SSD tier (on either thread, once spill_ready said yes); its SSD serial, 0 when it
+         // could not be written.  Never throws.
+         auto spill_write = [&](const strata::core::SavedConversation& img, const char* why) -> uint64_t {
+@@ -17259,7 +17505,199 @@ int main(int argc, char** argv) {
+             });
+         };
+         pool_topup();   // the first request's checkpoints find the pool full
++        // STRATA_SPILL_DIRECT: the RAM one copy of the session's running state takes (what a checkpoint holds too), 0: unknown
++        auto direct_state_bytes = [&](const strata::core::SessionState& session, std::string& why) -> uint64_t {
++            ConvStateSizes z;
++            if (!strata::core::conversation_session_sizes(g, session, z, why)) return 0;
++            return (uint64_t) z.gdn + z.ple + (uint64_t) std::max<int64_t>(session.qsa_alloc, 0) *
++                   ((uint64_t) z.tail + z.dead + z.block_pos);
++        };
++        constexpr uint64_t kDirectBlock = uint64_t(18) << 20;   // the file's 16 MiB block and the small vectors
++        // STRATA_SPILL_DIRECT: `need` more bytes of RAM beside the floor (idle pools and the C library's free heap go back first)
++        auto direct_admit = [&](uint64_t need, std::string& why) -> bool {
++            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
++            std::optional<strata::core::HostMemoryReading> mem;
++            auto fits = [&] {
++                mem = strata::core::sample_host_memory();
++                return strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
++            };
++            if (fits()) return true;
++            pools_budget.shrink((size_t) -1);
++            (void) strata::core::release_free_heap();
++            if (fits()) return true;
++            why = "not enough RAM (" + std::to_string(need >> 20) + " MiB plus a floor of " +
++                  std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
++            return false;
++        };
++        // STRATA_SPILL_DIRECT: the park.  Never fatal but for a device that fails (as the RAM tier's capture); whatever else goes
++        // wrong, the conversation is simply not kept.
++        auto park_direct = [&](const ParkSource& src) -> bool {
++            struct ParkStage {
++                ParkStage() { strata::core::progress_at("request: writing the previous conversation to the SSD"); }
++                ~ParkStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
++            } park_stage;
++            if (!conversations.wants((int64_t) src.ids.size())) {
++                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens, below the %lld minimum)\n",
++                             src.ids.size(), (long long) o.conversation_cache_min_tokens);
++                return true;
++            }
++#ifdef STRATA_WITH_LOOP
++            const strata::core::ConversationView view{src.ids, src.imgs, src.checks, src.cvec, src.loop_key};
++#else
++            const strata::core::ConversationView view{src.ids, src.imgs, src.checks, src.cvec};
++#endif
++            size_t estimate = 0;   // (validates the checkpoints too)
++            uint64_t state = 0;
++            if (!strata::core::conversation_snapshot_bytes(view, src.session, g, src.draft0, estimate, err) ||
++                (state = direct_state_bytes(src.session, err)) == 0) {
++                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", err.c_str());
++                err.clear();
++                return true;
++            }
++            if (!spill_ready_for((int64_t) src.ids.size(), estimate, "straight from the GPU")) return true;
++            // what this takes in RAM: a copy of the running state, the token lists and the write block
++            const uint64_t need = state + src.ids.size() * 16 + kDirectBlock;
++            std::string why;
++            if (!direct_admit(need, why)) {
++                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", why.c_str());
++                return true;
++            }
++            const auto t0 = Clock::now();
++            strata::core::SavedConversation meta;
++            std::vector<strata::core::SessionKvSource> sources;
++            const std::vector<ConvCheckpoint> none;
++#ifdef STRATA_WITH_LOOP
++            const strata::core::ConversationView bare{src.ids, src.imgs, none, src.cvec, src.loop_key};
++#else
++            const strata::core::ConversationView bare{src.ids, src.imgs, none, src.cvec};
++#endif
++            strata::core::conversation_checkpoint_join(nullptr);
++            if (!strata::core::conversation_snapshot_sources(meta, sources, bare, src.session, g, src.draft0, err)) return false;
++            // the checkpoints are written from where they are: lent to the image and taken back whichever way this ends
++            struct Lend {
++                std::vector<ConvCheckpoint>& own; std::vector<ConvCheckpoint>& lent;
++                Lend(std::vector<ConvCheckpoint>& a, std::vector<ConvCheckpoint>& b) : own(a), lent(b) { lent.swap(own); }
++                ~Lend() { own.swap(lent); }
++            };
++            uint64_t serial = 0;
++            std::vector<size_t> gone;
++            {
++                const Lend lend(src.checks, meta.checkpoints);
++                strata::core::SessionWriteOptions wo;
++                wo.durable = spill.persistent();   // (a folder of this process means nothing after a power loss)
++                wo.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
++                wo.progress = [](uint64_t, uint64_t) { strata::core::progress_beat(); };
++                if (spill.put_streamed(meta, sources, *spill_id, wo, why, &serial)) gone = spill.drop_rewritten(meta, serial);
++            }
++            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++            if (serial == 0) {
++                std::fprintf(stderr, "strata serve: conversation cache: could not write %zu tokens to the SSD tier: %s\n",
++                             src.ids.size(), why.c_str());
++                return true;
++            }
++            const auto en = spill.find(serial);
++            if (en) { std::lock_guard<std::mutex> lk(spill_cost_mu); spill_cost.saw_write(en->bytes, ms); }
++            std::fprintf(stderr, "strata serve: conversation cache: wrote %zu tokens%s straight to the SSD tier in %.1f ms (%llu MiB); "
++                                 "on SSD %zu, %llu MiB\n", src.ids.size(), src.what.c_str(), ms,
++                         (unsigned long long) ((en ? en->bytes : 0) >> 20), spill.size(), (unsigned long long) (spill.bytes() >> 20));
++            for (const size_t n : gone)
++                std::fprintf(stderr, "strata serve: conversation cache: dropped superseded snapshot %zu tokens (extended by %zu)\n",
++                             n, src.ids.size());
++            return true;
++        };
++        // STRATA_SPILL_VERIFY=1 (tests): a conversation just restored whole is written out again from the session; the two files
++        // must be the same byte for byte (every K/V cell, the running state, the checkpoints)
++        auto direct_verify = [&](const strata::core::ConversationSpill::Entry& en, const strata::core::QsaState* draft) {
++            const std::vector<ConvCheckpoint> none;
++#ifdef STRATA_WITH_LOOP
++            const strata::core::ConversationView bare{live, live_imgs, none, cvec_cached, loop_key_cached};
++#else
++            const strata::core::ConversationView bare{live, live_imgs, none, cvec_cached};
++#endif
++            strata::core::SavedConversation again;
++            std::vector<strata::core::SessionKvSource> sources;
++            std::string why;
++            size_t bytes = 0;
++            const std::string path = en.file.string() + ".verify";
++            bool ok = strata::core::conversation_snapshot_sources(again, sources, bare, ss, g, draft, why);
++            if (ok) {
++                again.checkpoints.swap(checks);
++                ok = strata::core::session_file_write(path, again, sources, *spill_id, bytes, why);
++                again.checkpoints.swap(checks);
++            }
++            // The one place that may differ: each index layer's last row, the block still being filled.  Every restore (the RAM
++            // tier's too) sets it from the running state (conversation_checkpoint_restore), and nothing reads what was there.
++            std::vector<std::pair<uint64_t, uint64_t>> spare;
++#ifdef STRATA_WITH_LOOP
++            const uint64_t loop_trailer = en.loop_key != 0 ? 16 : 0;
++#else
++            const uint64_t loop_trailer = 0;
++#endif
++            uint64_t kv_at = bytes - 16 - loop_trailer;
++            for (const auto& s : sources) { kv_at -= 12 * 8; for (const size_t n : s.sizes) kv_at -= n; }
++            for (const auto& s : sources) {
++                kv_at += 12 * 8;
++                for (const size_t n : s.sizes) kv_at += n;
++                if (s.pooled_rows > 0) spare.push_back({kv_at - (uint64_t) s.idx_dim * sizeof(float), kv_at});
++            }
++            uint64_t differ = 0, rebuilt = 0, first = 0, at = 0;
++            std::FILE* a = ok ? std::fopen(en.file.string().c_str(), "rb") : nullptr;
++            std::FILE* b = ok ? std::fopen(path.c_str(), "rb") : nullptr;
++            std::vector<char> x(size_t(1) << 20), y(size_t(1) << 20);
++            for (size_t n = 1; a && b && n > 0; at += n) {
++                n = std::fread(x.data(), 1, x.size(), a);
++                const size_t m = std::fread(y.data(), 1, y.size(), b);
++                if (m != n) { ++differ; break; }
++                for (size_t i = 0; i < n; ++i) {
++                    if (x[i] == y[i]) continue;
++                    const uint64_t p = at + i;
++                    if (std::any_of(spare.begin(), spare.end(), [&](const auto& r) { return p >= r.first && p < r.second; })) { ++rebuilt; continue; }
++                    // (the last 16 bytes hold the payload's hash: another one when a rebuilt row differs)
++                    if (rebuilt > 0 && p >= bytes - 16 && p < bytes - 8) continue;
++                    if (differ++ == 0) first = p;
++                }
++            }
++            if (a) std::fclose(a);
++            if (b) std::fclose(b);
++            std::remove(path.c_str());
++            std::fprintf(stderr, "strata serve: conversation cache: SPILL_VERIFY %zu tokens: %s (%llu bytes compared, %llu differ, the "
++                                 "first at %llu; %llu more in the %zu index rows a restore rebuilds)%s%s\n",
++                         live.size(), a && b && differ == 0 && at == en.bytes ? "identical" : "DIFFERENT",
++                         (unsigned long long) at, (unsigned long long) differ, (unsigned long long) first, (unsigned long long) rebuilt,
++                         spare.size(), why.empty() ? "" : ": ", why.c_str());
++        };
++        // ... and one restored up to a checkpoint: the file is read once more and every K/V byte that should have landed is compared
++        // with what the session holds (the running state is the checkpoint's, mounted after this)
++        auto direct_verify_prefix = [&](const strata::core::ConversationSpill::Entry& en, int64_t upto, const strata::core::QsaState* draft) {
++            const size_t layers = (size_t) std::max<int64_t>(ss.qsa_alloc, 0);
++            std::vector<strata::core::SessionKvSource> now(layers + (draft ? 1 : 0));
++            std::string why;
++            bool ok = cudaDeviceSynchronize() == cudaSuccess;
++            for (size_t j = 0; ok && j < layers; ++j)
++                ok = strata::core::conversation_kv_source(now[j], ss.qsa_states[(size_t) ss.qsa_ord0 + j], g, upto, true, why);
++            if (ok && draft) ok = strata::core::conversation_kv_source(now.back(), *draft, g, upto, false, why);
++            uint64_t compared = 0, differ = 0;
++            std::vector<uint8_t> held(size_t(16) << 20);
++            strata::core::SavedConversation again;
++            bool touched = false;
++            ok = ok && spill.read_into(en.serial, *spill_id, {}, [&](const strata::core::SavedConversation& m,
++                                                                      std::vector<strata::core::SessionKvTarget>& t, std::string& w) {
++                if (!strata::core::conversation_snapshot_targets(t, m, upto, ss, g, draft, w)) return false;
++                for (size_t j = 0; j < t.size(); ++j)
++                    t[j].write = [&, j](size_t part, size_t offset, const void* src, size_t n) {
++                        if (n > held.size() || !now[j].read(part, offset, held.data(), n)) return false;
++                        for (size_t i = 0; i < n; ++i) differ += held[i] != static_cast<const uint8_t*>(src)[i];
++                        compared += n;
++                        return true;
++                    };
++                return true;
++            }, again, touched, why);
++            std::fprintf(stderr, "strata serve: conversation cache: SPILL_VERIFY first %lld of %zu tokens: %s (%llu K/V bytes compared, "
++                                 "%llu differ)%s%s\n", (long long) upto, en.live.ids.size(), ok && differ == 0 ? "identical" : "DIFFERENT",
++                         (unsigned long long) compared, (unsigned long long) differ, why.empty() ? "" : ": ", why.c_str());
++        };
+         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
++            if (spill_direct) return park_direct(src);
+             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
+             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
+             // Named, so a stall report says "parking"; its copies beat (conversation_copy.hpp), so the watchdog
+@@ -19513,7 +19951,7 @@ int main(int argc, char** argv) {
  #else
                          "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
  #endif
@@ -5332,7 +6441,7 @@ index 18a3684..4d3bb73 100644
                          (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                           ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                          (long long) slots_all, (long long) (g.n_layers * g.n_expert), (long long) mib_all,
-@@ -19945,6 +20130,22 @@ int main(int argc, char** argv) {
+@@ -19945,6 +20383,22 @@ int main(int argc, char** argv) {
                  reserve = std::strtoll(tk[0].c_str(), nullptr, 10);
                  dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
              } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
@@ -5355,7 +6464,200 @@ index 18a3684..4d3bb73 100644
              if (!xcache.segmented()) {
                  e = "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)";
                  return false;
-@@ -25705,6 +25906,7 @@ int main(int argc, char** argv) {
+@@ -25015,7 +25469,29 @@ int main(int argc, char** argv) {
+                 }   // (the other written ones are freed here: they are on the SSD tier)
+             }
+             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
+-            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
++            // STRATA_SPILL_DIRECT: an entry that serves this prompt best is only chosen here; it is read once the outgoing
++            // conversation is written (below), straight into the session
++            std::optional<strata::core::ConversationCache::Match> direct;
++            std::optional<strata::core::ConversationSpill::Entry> direct_entry;
++            if (spill_direct && spill.size() > 0 && spill_id) {
++#ifdef STRATA_WITH_LOOP
++                const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
++#else
++                const auto sp = spill.best(ids, req_imgs, want_cvec);
++#endif
++                const int64_t have = std::max({resume, slot_tokens, parked.tokens});
++                if (sp.tokens > have) direct_entry = spill.find(sp.serial);
++                if (direct_entry) {
++                    std::lock_guard<std::mutex> lk(spill_cost_mu);
++                    const double again = spill_cost.reread_ms(sp.tokens - have), read = (double) direct_entry->bytes / spill_cost.read_bytes_per_ms;
++                    if (again > strata::core::SpillCost::kMargin * read) direct = sp;
++                    else std::fprintf(stderr, "strata serve: conversation cache: %lld tokens of this prompt are on the SSD tier, but reading "
++                                              "%lld of them again (about %.0f ms) costs less than that entry's %llu MiB (about %.0f ms)\n",
++                                      (long long) sp.tokens, (long long) (sp.tokens - have), again,
++                                      (unsigned long long) (direct_entry->bytes >> 20), read);
++                }
++            }
++            if (!from_ssd && !spill_direct && spill.enabled() && spill.size() > 0 && stages.empty()) {
+ #ifdef STRATA_WITH_LOOP
+                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
+ #else
+@@ -25069,7 +25545,7 @@ int main(int argc, char** argv) {
+                           conversations.borrows(parked);
+             if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
+                 incoming.emplace(conversations.take(parked.index));
+-            if (incoming || borrow) slot_source = -1;
++            if (incoming || borrow || direct) slot_source = -1;
+             // Reject the entire image before parking/overwriting the outgoing
+             // state. Invalid entries can safely fall back to its existing prefix.
+             if (incoming && incoming->stage_images.size() != stages.size()) {
+@@ -25152,7 +25628,7 @@ int main(int argc, char** argv) {
+             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
+             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
+             bool pin_sibling = false;
+-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
++            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && !direct && slot_source < 0 &&
+                 resume == req_pin && live_ok)
+                 for (const ConvCheckpoint& c : checks)
+                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
+@@ -25163,7 +25639,7 @@ int main(int argc, char** argv) {
+             // this request's path that the next park drops as superseded (reply_branch.hpp).  A real switch (another
+             // conversation, a parked one coming back, a batch slot, a borrow, another cvec) parks as before.
+             bool reply_replaced = false;
+-            if (!from_live && !incoming && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
++            if (!from_live && !incoming && !borrow && !direct && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
+ #ifdef STRATA_WITH_LOOP
+                 want_cvec == cvec_cached && want_loop_key == loop_key_cached && resume > 0) {
+ #else
+@@ -25203,7 +25679,7 @@ int main(int argc, char** argv) {
+             // reads every stage's image and the rewind below restores each stage's checkpoint either way, as for
+             // pin_sibling (4.6 s at 900K on two RTX 3090s).
+             const bool rewind_skip =
+-                o.conversation_cache_rewind_keep > 0 && !from_live && resume > 0 && live_ok && !incoming && !borrow &&
++                o.conversation_cache_rewind_keep > 0 && !from_live && resume > 0 && live_ok && !incoming && !borrow && !direct &&
+                 slot_source < 0 && lent_slot < 0 && req_imgs.empty() &&
+                 strata::program::conv_cache::rewind_keep(live.data(), (int64_t) live.size(), ids.data(), resume,
+                                                          o.conversation_cache_rewind_keep);
+@@ -25241,10 +25717,10 @@ int main(int argc, char** argv) {
+             } park_drops_reset{park_drops};
+             if (park_async_env()) {
+ #ifdef STRATA_WITH_LOOP
+-                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached ||
++                const bool drops_all = incoming.has_value() || borrow || direct || slot_source >= 0 || want_cvec != cvec_cached ||
+                                        want_loop_key != loop_key_cached;
+ #else
+-                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached;
++                const bool drops_all = incoming.has_value() || borrow || direct || slot_source >= 0 || want_cvec != cvec_cached;
+ #endif
+                 park_drops = [&, drops_all](const ConvCheckpoint& c) {
+                     return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
+@@ -25342,6 +25818,11 @@ int main(int argc, char** argv) {
+                 }
+                 if (!swapped_parked) err.clear();
+             }
++            struct SpillGuard {   // the entry this request reads next: the outgoing conversation's write must not delete it
++                strata::core::ConversationSpill& s;
++                ~SpillGuard() { s.guard(0); }
++            } spill_guard{spill};
++            spill.guard(direct ? direct->serial : 0);
+             if (borrow && !keep_branch && park_worth) {
+                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
+                 const bool parked_ok = park_current(0);
+@@ -25364,7 +25845,7 @@ int main(int argc, char** argv) {
+                         return 1;
+                     }
+                 }
+-            } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
++            } else if ((!from_live || incoming || direct || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
+                        !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
+                 std::printf("ERR %s\n", err.c_str());
+                 return 1;
+@@ -25671,6 +26152,91 @@ int main(int argc, char** argv) {
+                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                              conversations.size(), conversations.bytes());
+             }
++            if (direct) {   // STRATA_SPILL_DIRECT: the outgoing conversation is on the SSD; this one is read into its place
++                const auto t0 = Clock::now();
++                const int64_t upto = direct->tokens;
++                const strata::core::QsaState* draft = use_mtp ? &mtp.kv_state() : nullptr;
++                // the checkpoints this prompt would not resume from go first: their RAM is the incoming ones'
++                checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
++                    return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
++                }), checks.end());
++                strata::core::SavedConversation meta;
++                std::string why;
++                bool written = false, ok = false;
++                try {
++                    strata::core::SessionReadLimits limits;
++                    limits.progress = [](uint64_t, uint64_t) { strata::core::progress_beat(); };
++                    uint64_t ids_n = direct_entry->live.ids.size();
++                    for (const auto& c : direct_entry->checkpoints) ids_n += c.ids.size();
++                    const uint64_t need = direct_state_bytes(ss, why) * (direct_entry->checkpoints.size() + 1) +
++                                          ids_n * sizeof(int32_t) + kDirectBlock;
++                    limits.admit = [&](uint64_t, std::string& w) { return direct_admit(need, w); };
++                    if (!strata::core::conversation_session_read_limits(limits, ss, g, draft, (uint64_t) o.max_context,
++                                                                        (uint64_t) std::max(o.prompt_cache, 1), why)) {
++                    } else if (!kvg_ensure(upto + 256, kv_quiesce)) {
++                        why = "the K/V cannot grow to it";
++                    } else {
++                        ok = spill.read_into(direct->serial, *spill_id, limits,
++                                             [&](const strata::core::SavedConversation& m, std::vector<strata::core::SessionKvTarget>& t,
++                                                 std::string& w) {
++                                                 return strata::core::conversation_snapshot_targets(t, m, upto, ss, g, draft, w);
++                                             }, meta, written, why);
++                        if (ok && !strata::core::conversation_snapshot_targets_finish(meta, upto, direct->live, ss, g, draft, why)) {
++                            ok = false;
++                            spill.drop_serial(direct->serial);
++                        }
++                    }
++                } catch (const std::bad_alloc&) {
++                    ok = false;
++                    why = "not enough RAM to read it";
++                }
++                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++                if (ok) {
++                    checks.clear();
++                    if (direct->live) {
++                        checks = std::move(meta.checkpoints);
++                        live = std::move(meta.live.ids);
++                        live_imgs = std::move(meta.live.imgs);
++                    } else {
++                        for (ConvCheckpoint& c : meta.checkpoints)
++                            if ((int64_t) c.ids.size() <= upto && starts_with(c.ids, c.imgs)) checks.push_back(std::move(c));
++                        live.clear();
++                        live_imgs.clear();
++                        for (const ConvCheckpoint& c : checks)
++                            if ((int64_t) c.ids.size() == upto) { live = c.ids; live_imgs = c.imgs; }
++                    }
++                    for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
++                    cvec_cached = meta.cvec;
++#ifdef STRATA_WITH_LOOP
++                    loop_key_cached = meta.loop_key;
++#endif
++                    resume = upto;
++                    from_live = direct->live;
++                    lent_slot = -1;
++                    std::lock_guard<std::mutex> lk(spill_cost_mu);
++                    spill_cost.saw_read(direct_entry->bytes, ms);
++                    std::fprintf(stderr, "strata serve: conversation cache: read %lld of %zu tokens (%s) straight from the SSD tier in "
++                                         "%.1f ms (%llu MiB); on SSD %zu, %llu MiB\n", (long long) upto, direct_entry->live.ids.size(),
++                                 from_live ? "live" : "checkpoint", ms, (unsigned long long) (direct_entry->bytes >> 20), spill.size(),
++                                 (unsigned long long) (spill.bytes() >> 20));
++                    if (std::getenv("STRATA_SPILL_VERIFY") != nullptr) {
++                        if (direct->live) direct_verify(*direct_entry, draft);
++                        else direct_verify_prefix(*direct_entry, upto, draft);
++                    }
++                } else {
++                    if (written) {   // the session is neither conversation now: this prompt is read from its start
++                        live.clear();
++                        live_imgs.clear();
++                        checks.clear();
++                        resume = 0;
++                        from_live = false;
++                    }
++                    err.clear();
++                    std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier (%s); "
++                                         "the prompt is read again from token %lld\n", direct_entry->live.ids.size(), why.c_str(),
++                                 (long long) resume);
++                }
++            }
+ #ifdef STRATA_WITH_LOOP
+             if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {
+ #else
+@@ -25705,6 +26271,7 @@ int main(int argc, char** argv) {
                      std::fflush(stdout);
                      return 1;
                  }
@@ -5363,7 +6665,7 @@ index 18a3684..4d3bb73 100644
              }
              // STRATA_KV_HOST_SHRINK=1: reclaim pinned host K/V steps past this prompt (or longest parked conversation
              // when STRATA_KV_GROW_HOLD=1). Skipped with batch slots because g_kv_lazy spans every session.
-@@ -30290,9 +30492,17 @@ int main(int argc, char** argv) {
+@@ -30290,9 +30857,17 @@ int main(int argc, char** argv) {
                      if (src.complement_ready() && !src.soft_commit_exchanges()) {
                          apply_pending(true);   // not possible here: the plain wait
                      } else {
@@ -5382,7 +6684,23 @@ index 18a3684..4d3bb73 100644
                          aflipped = true;
                          ++aov_flips;
                          agate.active.store(true, std::memory_order_release);
-@@ -30335,7 +30545,7 @@ int main(int argc, char** argv) {
+@@ -30306,10 +30881,14 @@ int main(int argc, char** argv) {
+                 // RAM places of experts of their layer that are not routed to (count below 0.5), one pair per layer,
+                 // the largest difference first.  One blob read each, on this thread; the RAM stays the same size, and
+                 // the routing, the weights and the VRAM tier's own rule are untouched.
+-                static const int ram_adapt_n = [] {
++                static const int ram_adapt_env = [] {
+                     const char* e = std::getenv("STRATA_RAM_ADAPT");
+                     return e != nullptr ? std::max(0, std::atoi(e)) : 0;
+                 }();
++                // PS5 STRATA_PS5_RAM_FOLLOW_CELLS: only from that K/V size on
++                const int ram_adapt_n = (kvg.on ? kvg.cells : (int64_t) p) >= ps5_follow_cells ? ram_adapt_env : 0;
++                // PS5 STRATA_PS5_RAM_ADAPT_MAX=N (default 0: no limit): at most N pairs a window, the largest gain first
++                static const size_t ram_adapt_max = [] { const char* e = std::getenv("STRATA_PS5_RAM_ADAPT_MAX"); return e != nullptr ? (size_t) std::max(0, std::atoi(e)) : (size_t) 0; }();
+                 if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
+                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
+                     !remote_opt && o.batch == 0) {
+@@ -30335,7 +30914,7 @@ int main(int argc, char** argv) {
                              if (r[e] >= 0) continue;   // in VRAM
                              const float ue = u[e] + (sd != nullptr ? sd[e] : 0.0f);
                              if (src.has_resident(l, e)) outs.push_back({ue, e});
@@ -5391,7 +6709,7 @@ index 18a3684..4d3bb73 100644
                          }
                          // the GPU tier's own next picks are left to it: its round takes the layer's most used experts
                          // outside VRAM (about 2 a layer a round), and a RAM place spent on one of them is skipped at the
-@@ -30401,7 +30611,7 @@ int main(int argc, char** argv) {
+@@ -30401,7 +30980,7 @@ int main(int argc, char** argv) {
                          for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                              if (r[e] >= 0) continue;   // in VRAM: the RAM copy does not hold it
                              if (src.has_resident(l, e)) outs.push_back(e);
@@ -5400,7 +6718,15 @@ index 18a3684..4d3bb73 100644
                          }
                          const size_t ni = std::min(ins.size(), kRamAdaptPerLayer), no = std::min(outs.size(), kRamAdaptPerLayer);
                          std::partial_sort(ins.begin(), ins.begin() + (std::ptrdiff_t) ni, ins.end(),
-@@ -30446,6 +30656,14 @@ int main(int argc, char** argv) {
+@@ -30416,6 +30995,7 @@ int main(int argc, char** argv) {
+                     // the incoming expert was usually just read for the window before: a pair whose `in` still sits in that
+                     // read's stage buffer moves with a copy out of it (no file read); n caps only the pairs that need the file read
+                     int file_left = ram_adapt_n;
++                    if (ram_adapt_max > 0 && swaps.size() > ram_adapt_max) swaps.resize(ram_adapt_max);
+                     for (const RamSwap& x : swaps) {
+                         if (src.replace_resident_staged(x.layer, x.in, x.out)) continue;
+                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
+@@ -30446,6 +31026,14 @@ int main(int argc, char** argv) {
                                  kvg.on ? "no VRAM is left" : "no pinned RAM is left");
                      return 1;
                  }
@@ -5415,7 +6741,22 @@ index 18a3684..4d3bb73 100644
                  tr("window", p, T);
                  const Clock::time_point tw0 = Clock::now();
                  // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
-@@ -33530,6 +33748,20 @@ int main(int argc, char** argv) {
+@@ -31685,6 +32273,14 @@ int main(int argc, char** argv) {
+                 helper_bytes_before = bytes;
+             }
+         }
++        // STRATA_SPILL_DIRECT with --conversation-spill-persist: a conversation is written when another one takes its place, so the one
++        // still in the session at a clean stop (QUIT, or the server closed stdin) is written here, or a restart would keep all but it
++        if (spill_direct && spill.persistent() && live_ok && !live.empty() && cudaDeviceSynchronize() == cudaSuccess) {
++            spill.guard(0);
++            err.clear();
++            if (!park_current(0))
++                std::fprintf(stderr, "strata serve: conversation cache: the last conversation was not saved at the stop (%s)\n", err.c_str());
++        }
+         save_profile("exit");   // #477: QUIT, or the server closed stdin
+ #if defined(STRATA_USE_HIP) && defined(__linux__)
+         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
+@@ -33530,6 +34126,20 @@ int main(int argc, char** argv) {
              std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                          "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                          drive.d.pcie_num);

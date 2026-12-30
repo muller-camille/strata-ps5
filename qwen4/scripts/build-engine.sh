@@ -2,7 +2,7 @@
 # Get Strata, apply the PS5 patch and build the engine for gfx1013 (on the PS5, as ps5; ~25 min).
 #   build-engine.sh                          -> v0.2.29: /data/build/q4/Strata-v0229 (source, also the server's Python),
 #                                               /data/build/q4/build-engine-gfx1013/strata
-#   STRATA_VERSION=0.2.35 build-engine.sh    -> v0.2.35 (porting, qwen4/notes/port-v0.2.35.md): /data/build/q4/Strata-v0235,
+#   STRATA_VERSION=0.2.35 build-engine.sh    -> v0.2.35 (~8 min, qwen4/notes/port-v0.2.35.md): /data/build/q4/Strata-v0235,
 #                                               /data/build/q4/build-engine-v0235-gfx1013/strata - beside the v0.2.29 build, never over it
 # Needs ROCm 7.2.4 and ~/compat (docs/04-rocm.md). Stop the server first: the build needs the RAM.
 # Without internet on the console, put the source at $SRC first (a git tree at the commit below; the script applies the patch).
