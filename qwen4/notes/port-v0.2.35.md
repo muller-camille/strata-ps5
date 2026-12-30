@@ -146,6 +146,7 @@ Checks:
       bytes of 2.4 GB; these long comparisons were not run again
 - [x] one byte changed in a file: refused, the prompt read again, the right answer
 - [x] a restart, for a conversation written before the stop and for the one in progress
+- [x] on the console, the session and index files are created private (0600)
 - [x] conversations with pictures: 8 of 8 answers right
 - [x] lowest `MemAvailable` with the 241K conversation: 1,361 MiB
 - [x] the engine's unit tests for the files and the SSD tier, also with the address and undefined-behaviour sanitizers
@@ -180,7 +181,7 @@ arguments differ for the larger model and window: `--expert-cache 2000`, `--resi
 results are **not** bit-identical to the short path's (rounding order).
 
 Since the evening of 30 Dec 2026 the service also [keeps conversations on the SSD](#conversations-kept-on-the-ssd). Its engine
-is this patch without the last fix (private index files); there the folder itself is private.
+is built from this patch, private index files included.
 
 ## Measured on the console (30 Dec 2026)
 
