@@ -86,7 +86,8 @@ The patch also has two switches that the config leaves **off**: `STRATA_PS5_KV_D
 experts that a long conversation pushes out of GPU memory in RAM instead of reading them from the M.2. Measured: at
 200K tokens follow-up answers are ~10 % faster and the first answer after the prompt 15-65 % faster, at 100K nothing changes,
 and short chats are 3-5 % slower. The results are the same bits (three 110K-token requests, 200 positions each). Worth trying
-if you mostly work above 150K tokens.
+if you mostly work above 150K tokens. With the v0.2.35 patch, `STRATA_PS5_RAM_FOLLOW_CELLS` turns them on only from a given
+conversation length, so short chats keep their speed ([port notes](../qwen4/notes/port-v0.2.35.md#hybrid-ram-tier)).
 
 The patch also contains: the q5_1 K/V format (`--kv q5_1`, Hadamard-rotated, 768 bytes per cell), the engine's RAM
 handling for the picture reader (`VRAM` command), the PS5 drafter tool `mtp_qwen4_rt_ps5.py`, gfx1013 build fixes, the
