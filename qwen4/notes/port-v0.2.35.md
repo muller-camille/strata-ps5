@@ -2,8 +2,9 @@
 
 Status (30 Dec 2026): built, measured and **in service on one console since 30 Dec 2026** with an IQ4_XS build of the 35B-A3B
 model and a 360K window. `qwen4/ps5-qwen4-strata-v0235.patch` applies to Strata tag v0.2.35 (`1503ce9f3b2b`): the 17 Dec
-patch (`ps5-qwen4-strata-v0229.patch`, `c009afd`) carried over, plus two PS5 changes made on this version, the
-[slim build](#slim-build) and the [hybrid RAM tier](#hybrid-ram-tier). Not done yet: the server
+patch (`ps5-qwen4-strata-v0229.patch`, `c009afd`) carried over, plus three PS5 changes made on this version, the
+[slim build](#slim-build), the [hybrid RAM tier](#hybrid-ram-tier) and
+[conversations kept on the SSD](#conversations-kept-on-the-ssd). Not done yet: the server
 with the default IQ3_XXS model. `build-engine.sh` still builds v0.2.29 unless asked.
 
 ## What v0.2.35 changes for the console
@@ -91,6 +92,72 @@ same tokens, a hash of the whole logit vector at each of the 1,710 answer positi
 
 `LM_FORCE` was on in all four runs, so this says nothing about that switch.
 
+## Conversations kept on the SSD
+
+The console has room for one conversation in the GPU's memory. When another one takes its place, going back to the first means
+reading it again from the start: 154 s at 112K tokens. Strata v0.2.35 can keep conversations (`--conversation-cache-mib`,
+`--conversation-spill-dir`), but it copies each one to RAM first. On this console that is not safe: with a 116K-token
+conversation kept, reading a 160K-token prompt left 121 MiB free and the test's memory guard stopped the engine.
+
+`STRATA_SPILL_DIRECT=1` (off by default) keeps them on the SSD only. The K/V goes from the GPU to the file in 16 MiB blocks and
+comes back the same way. RAM holds one block and one copy of the running state (about 66 MB). The RAM pools upstream reserves
+for its cache are not made: they took 1.3 GiB from the experts and slowed the answers by 8-15%.
+
+```
+"env":  "STRATA_SPILL_DIRECT": "1"
+"args": "--conversation-cache-mib", "4096", "--conversation-cache-min-free-mib", "200",
+        "--conversation-spill-dir", "/data/build/q4/conversation-cache", "--conversation-spill-mib", "20480",
+        "--conversation-spill-persist"
+```
+
+- `--conversation-cache-mib` only has to be above 0 here: nothing is kept in RAM.
+- `--conversation-spill-persist` keeps the conversations across restarts. With `STRATA_SPILL_DIRECT` the one in progress is saved
+  too when the engine stops normally. After a crash, what was not yet written is read again.
+- One GPU, no batch slots, no shared K/V. Conversations under 1,024 tokens are not kept.
+- A damaged file is refused (checksum) and the prompt is read from the start.
+- `STRATA_SPILL_VERIFY=1` (tests) compares each restored conversation with its file.
+
+**Privacy: the files hold the conversations, not encrypted.** Deleting a chat in the client does not delete its file: it stays
+until the size limit pushes out the oldest ones. Make the folder yourself, for the server's account only (`mkdir`, then
+`chmod 700`). The patch also makes upstream's index files (`*.meta`, which hold the token ids) private, as the session files
+already were.
+
+Measured with made-up text (IQ4_XS, whole request with a short answer, another conversation in between):
+
+| conversation | read again | from the SSD | file written in | file read in |
+| ---: | ---: | ---: | ---: | ---: |
+| 112,469 tokens | 154 s | 2.6 s | 0.6 s | 0.7 s |
+| 241,216 tokens | 355 s | 3.8 s | 1.1 s | 1.2 s |
+
+"Read again" is the time of the conversation's first full read. Speed without a switch, two runs each of two prompts, the
+engine without the cache against this one with it:
+
+| | without | with |
+| --- | ---: | ---: |
+| reading 11,619 tokens (tokens/s) | 667 / 665 | 666 / 669 |
+| reading 12,199 tokens | 693 / 686 | 681 / 681 |
+| answers, first prompt | 42.8 / 43.0 | 42.6 / 42.4 |
+| answers, second prompt | 46.7 / 46.5 | 46.7 / 46.5 |
+
+Checks:
+
+- [x] whole restores of 10K-13K tokens and a prefix of 19.5K: 0 bytes differ, apart from the spare index rows that a restore
+      rebuilds. On an earlier build that did not tell those rows apart, 248K tokens were identical and 159K differed in 4,872
+      bytes of 2.4 GB; these long comparisons were not run again
+- [x] one byte changed in a file: refused, the prompt read again, the right answer
+- [x] a restart, for a conversation written before the stop and for the one in progress
+- [x] on the console, the session and index files are created private (0600)
+- [x] conversations with pictures: 8 of 8 answers right
+- [x] lowest `MemAvailable` with the 241K conversation: 1,361 MiB
+- [x] the engine's unit tests for the files and the SSD tier, also with the address and undefined-behaviour sanitizers
+- [ ] a long run with many conversations; the size limit reached on the console
+
+At 241K tokens the model swapped two codes hidden in the text. The engine without the cache gives the same two wrong answers.
+An answer after a restore can be worded differently from one given without the switch. The engine without the change does the same
+(see [the same prompt after other prompts](#the-same-prompt-after-other-prompts)).
+
+Each switch writes the conversation left behind: about 14-23 MB per 1,000 tokens, 3.4 GB at 241K.
+
 ## Configuration in service
 
 The switches of `config/q4-default.json` without `STRATA_UNBUFFERED_LOAD`, plus those below (`STRATA_PS5_LM_IMAGE` only since
@@ -112,6 +179,9 @@ arguments differ for the larger model and window: `--expert-cache 2000`, `--resi
 
 `STRATA_PREFILL_LM_FORCE` is upstream's switch: short prompts take the layer-by-layer path that long ones already take. Its
 results are **not** bit-identical to the short path's (rounding order).
+
+Since the evening of 30 Dec 2026 the service also [keeps conversations on the SSD](#conversations-kept-on-the-ssd). Its engine
+is built from this patch, private index files included.
 
 ## Measured on the console (30 Dec 2026)
 

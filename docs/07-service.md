@@ -76,7 +76,7 @@ describe and measure. The main arguments:
 | `--ple-row-cache` | 524288 | n-gram table rows kept in RAM (256 bytes each with the BF16 table, 136 with Q8_0). Changes speed and RAM, not results |
 | `--pcie-mode direct`, `--pcie-frac 1` | | experts that are not in GPU memory are computed by the GPU straight from page-locked RAM |
 | `--deterministic` | | the same prompt and settings give the same output (the exact-output tests depend on it) |
-| `--prompt-cache 2`, `--conversation-cache-mib 0` | | keep two conversation checkpoints between requests (a follow-up message does not re-read the whole conversation); no RAM for parked conversations |
+| `--prompt-cache 2`, `--conversation-cache-mib 0` | | keep two conversation checkpoints between requests (a follow-up message does not re-read the whole conversation); no RAM for parked conversations. The v0.2.35 patch can keep them [on the SSD](../qwen4/notes/port-v0.2.35.md#conversations-kept-on-the-ssd) instead |
 | `--vision` | | pictures, with the `vision` section |
 
 The `vision` section: the reader of step 5 (`gpu: true`), `max_tokens` 1024 per picture, `elastic: true` (started with
