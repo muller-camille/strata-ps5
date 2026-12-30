@@ -105,11 +105,13 @@ Teacher-forced against an fp16 K/V run, 13,651 positions:
 
 ## Kernel and driver
 
-- **Linux 7.3.3** with ps5-linux-patches `da36fbe`: the gfx1013 TLB flush fix (when a process's GPU address space
+- **Linux 7.3.8** with ps5-linux-patches `db267132`: the gfx1013 TLB flush fix (when a process's GPU address space
   changed, the driver did not invalidate the GPU's translations on this chip), GPU clock up to 2230 MHz, CPU clock control.
 - **`gfx1013-runlist-flush.patch`** (ours, opt-in, `amdgpu ps5_gfx1013_runlist_flush=3`): rebuilds the compute runlist
   after every KFD/SVM map and unmap so the GPU drops stale translations. Written for kernel 7.2.3 (idea from the BC-250
-  community); kept on with 7.3.3.
+  community); kept on with 7.3.3 and 7.3.8.
+- **The southbridge's 512 MiB of DDR4** is not used: the GPU can read it, but 7 times slower than the M.2
+  ([measurements](../linux/kernel/southbridge-ddr4.md)).
 - **`ttm.pages_limit`** and **`amdgpu.no_system_mem_limit`**: see [03](03-linux-ssd.md).
 
 ## Problems found and fixed

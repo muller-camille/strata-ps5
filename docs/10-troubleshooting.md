@@ -4,6 +4,7 @@
 | --- | --- | --- |
 | `build-ssd.sh`: "has no ps5_autoloader/" | `git log -1 --format=%ad` in `~/strata-ps5` | The scripts from before 17 Dec 2026 asked for a folder that the ps5-linux image does not have ([issue #1](https://github.com/armen181/strata-ps5/issues/1)). `git pull`, then run it again: [03](03-linux-ssd.md#32-the-ps5-boot-files). |
 | The TV stays black / the old system starts | which USB drive is plugged in | Only the SSD may be plugged in; the loader takes the first drive it finds. |
+| The PS5 comes back to its own home screen instead of Linux | was the light still blinking when you pressed the power button? | Linux never started. The usual reason: the button was pressed before rest mode was complete. Power it off completely, start the loader again, and wait **4 minutes** after the light turns orange before pressing the button (30 Dec 2026: two attempts without that wait failed, the one with it worked; others [report the same](https://github.com/ps5-linux/ps5-linux-loader/issues/94)). Rest mode must also keep the USB ports powered: Settings > System > Power Saving > Features Available in Rest Mode > Supply Power to USB Ports > Always. |
 | "Gave up waiting for root file system device" | - | The enclosure's UAS mode: add `usb-storage.quirks=<vendor>:<product>:u` to `cmdline.txt` ([03](03-linux-ssd.md#37-if-linux-does-not-find-its-root-on-the-ssd)). |
 | No network / unknown address | `ip -br a` on the TV console | The SSD system uses Ethernet by DHCP only. Check the cable; see your router's DHCP list. |
 | `ssh` refuses the password for root | - | Root logins are off; log in as `ps5`. |
@@ -26,4 +27,4 @@
 | `apt install` finds nothing | - | `sudo apt update` first: the SSD system keeps no package lists. |
 
 After any GPU fault, reset, timeout or kernel oops: stop, keep the logs, power off and on. A soft reset has not been
-reliable on this chip.
+reliable on this chip. Kernel 7.3.8 brings upstream's graphics core reset, which has not been tested here.
