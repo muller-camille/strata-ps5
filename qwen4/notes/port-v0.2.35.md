@@ -3,8 +3,8 @@
 Status (30 Dec 2026): built, measured and **in service on one console since 30 Dec 2026** with an IQ4_XS build of the 35B-A3B
 model and a 360K window. `qwen4/ps5-qwen4-strata-v0235.patch` applies to Strata tag v0.2.35 (`1503ce9f3b2b`): the 17 Dec
 patch (`ps5-qwen4-strata-v0229.patch`, `c009afd`) carried over, plus two PS5 changes made on this version, the
-[slim build](#slim-build) and the [hybrid RAM tier](#hybrid-ram-tier). Not done yet: a long soak test, and
-the server with the default IQ3_XXS model. `build-engine.sh` still builds v0.2.29 unless asked.
+[slim build](#slim-build) and the [hybrid RAM tier](#hybrid-ram-tier). Not done yet: the server
+with the default IQ3_XXS model. `build-engine.sh` still builds v0.2.29 unless asked.
 
 ## What v0.2.35 changes for the console
 
@@ -78,12 +78,23 @@ by default) give each its own mode, inside the same conversation:
 Neither is meant to change a weight or the routing. What was checked: with the configuration in service and a
 265K-token prompt, 1,024 of 1,024 blobs taken from the GPU cache were equal to the file's (`STRATA_PS5_KV_DEMOTE_CHECK=1`).
 `exact-check.sh` says nothing about these switches: it passes with the two base switches set, but its engine counters are
-then the same to the digit as without them, so its short prompts never use them. The bit-for-bit comparison of the two base
-switches in [docs/09](../../docs/09-how-it-works.md) (three 110K-token requests) was made with v0.2.29 and not repeated here.
+then the same to the digit as without them, so its short prompts never use them.
+
+So a longer comparison was made: one conversation of 1.7K, 35K and 102K tokens, then a new short chat, answers forced to the
+same tokens, a hash of the whole logit vector at each of the 1,710 answer positions (`STRATA_LOGPOS_HASH=1`):
+
+| against the run without following | experts moved | positions that differ |
+| --- | ---: | ---: |
+| the same run again | 0 | 0 |
+| the configuration in service (from 32,768 cells, at most 6 moves) | 4,592 | 0 |
+| always following, no cap | 15,248 | 0 |
+
+`LM_FORCE` was on in all four runs, so this says nothing about that switch.
 
 ## Configuration in service
 
-The switches of `config/q4-default.json` without `STRATA_PS5_LM_IMAGE` and `STRATA_UNBUFFERED_LOAD`, plus those below. The
+The switches of `config/q4-default.json` without `STRATA_UNBUFFERED_LOAD`, plus those below (`STRATA_PS5_LM_IMAGE` only since
+the measurements [with a picture](#prompts-with-a-picture)). The
 arguments differ for the larger model and window: `--expert-cache 2000`, `--resident-budget-gib 2.6`, `--max-context 368640`,
 `--prompt-cache 4`, no `--ple-row-cache`.
 
@@ -152,14 +163,38 @@ The configuration in service, checked before the switch and just after it:
       RAM tier nor `LM_FORCE`
 - [x] a 265,544-token prompt: both hidden facts found, read at 683 tokens/s, then answers at 19-28 tokens/s
 - [x] thinking, a tool call and its result, streaming, a picture, through the API
-- [x] lowest `MemAvailable` in all runs: 1,207 MiB
-- [ ] `tests/soak.py` (an hour of mixed use)
+- [x] lowest `MemAvailable` in the runs before the switch: 1,207 MiB
+- [x] `tests/soak.py` on the live server: 62 steps in 62 minutes, 0 failed, the engine never restarted, lowest `MemAvailable`
+      1,035 MiB, longest gap inside an answer 0.3 s; it includes a 249,508-token needle and 12 steps with a picture
+- [x] a bit-for-bit comparison of long answers with and without the hybrid RAM tier: [no difference](#hybrid-ram-tier)
 - [ ] `tests/validate.sh` as a whole
 - [ ] the server with the default IQ3_XXS model and its configuration
-- [ ] a bit-for-bit comparison of long answers with and without the hybrid RAM tier
 
 After a picture, answers run at 30-35 tokens/s until the reader stops (120 s without a picture) and its RAM returns to the
 experts. The reader's settings are the ones used with v0.2.29.
+
+### Prompts with a picture
+
+Without `STRATA_PS5_LM_IMAGE=1` a conversation that holds a picture is read chunk by chunk, about three times slower:
+
+| read | without | with |
+| --- | ---: | ---: |
+| 12,592 tokens, a picture first | 57 s | 19 s |
+| 12,775 tokens, the follow-up (read again in full) | 58 s | 19 s |
+| 12,990 tokens, no picture | 19 s | 19 s |
+| 99,930 tokens, a picture first | not measured | 142 s |
+
+All answers were right in both modes (8 of 8 without, 9 of 9 with: the number in the picture, a hidden word). The switch is not
+bit-identical: over 690 forced positions the first choice was the same at 97.2%, the mean change of the token's log-probability
+0.029. Each mode repeats itself exactly.
+
+### The same prompt after other prompts
+
+A new 36-token prompt gets slightly different logits depending on what the engine read before it: the log-probability of its
+first token was between -0.007 and -0.052 in seven tries, the answer the same. The cause is the engine's own exchange of experts
+between the GPU cache and the RAM (the CPU and GPU kernels round differently), which upstream documents in `generate.cpp`: with
+`--adapt-every 100000 --adapt-swaps 0` all seven tries of a second series were bit-equal. The hybrid RAM tier,
+`STRATA_VERIFY_DEVICE_PLAN` and `STRATA_PLE_FENCE` changed nothing in it. The same series of requests repeats itself exactly.
 
 ## Building and testing it beside the running setup
 
