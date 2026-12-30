@@ -132,7 +132,7 @@ More: [how it works and what was tried](docs/09-how-it-works.md), [troubleshooti
 | Folder | What it holds |
 | --- | --- |
 | `docs/` | the guide (steps 1-8) and the background pages |
-| `linux/kernel/` | Linux 7.3.3 for the PS5: download, check, patch, build (Docker), install |
+| `linux/kernel/` | Linux 7.3.8 for the PS5: download, check, patch, build (Docker), install |
 | `linux/ssd-os/` | the minimal Ubuntu 26.04 for the USB SSD: package list, settings, `build-ssd.sh` |
 | `linux/m2/` | `prepare-m2.sh`: the M.2 layout the PS5 OS leaves alone |
 | `linux/rocm/` | the ROCm apt source and pin, a rocBLAS check program |

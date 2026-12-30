@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the PS5 LLM OS onto a USB SSD, on a Linux PC with Docker: minimal Ubuntu 26.04, no desktop, about 600 MiB of
-# RAM used at idle, kernel 7.3.3 from ../kernel, ROCm 7.2.4, user ps5 with your SSH key, qwen4.service.
+# RAM used at idle, kernel 7.3.8 from ../kernel, ROCm 7.2.4, user ps5 with your SSH key, qwen4.service.
 #
 #   sudo ./build-ssd.sh --disk /dev/disk/by-id/usb-...  --boot-files DIR  --ssh-key ~/.ssh/id_ed25519.pub \
 #                       [--kernel /var/tmp/ps5-kernel/staging] [--timezone Etc/UTC] [--dns "1.1.1.1 8.8.8.8"] \
@@ -39,7 +39,7 @@ command -v docker >/dev/null || die "needs docker"
 [ -n "$DISK" ] && [ -n "$BOOTF" ] && [ -n "$KEY" ] || die "--disk, --boot-files and --ssh-key are required (see the top of this file)"
 [ -f "$BOOTF/bzImage" ] || die "$BOOTF has no bzImage: it is not a copy of your ps5-linux USB drive's FAT partition (label boot)"
 [ -s "$KEY" ] && grep -qE '^(ssh-|ecdsa-)' "$KEY" || die "$KEY is not an SSH public key"
-[ -f "$KST/boot/vmlinuz-7.3.3" ] && [ -f "$KST/boot/initrd.img-7.3.3" ] && [ -d "$KST/lib/modules/7.3.3" ] \
+[ -f "$KST/boot/vmlinuz-7.3.8" ] && [ -f "$KST/boot/initrd.img-7.3.8" ] && [ -d "$KST/lib/modules/7.3.8" ] \
   || die "no kernel in $KST: run ../kernel/make-kernel.sh first"
 [ -z "$PWF" ] || [ -s "$PWF" ] || die "$PWF is empty"
 
@@ -114,7 +114,7 @@ else
   until docker run --rm -it -v "$M":/target ps5llm-builder chroot /target passwd ps5; do echo "again:"; done
 fi
 
-echo "== boot partition: kernel 7.3.3, boot line, your drive's other boot files"
+echo "== boot partition: kernel 7.3.8, boot line, your drive's other boot files"
 mkdir -p "$M/boot/efi"; mount "$P2" "$M/boot/efi"
 F="$M/boot/efi"
 if [ -d "$BOOTF/ps5_autoloader" ]; then cp -r "$BOOTF/ps5_autoloader" "$F/"

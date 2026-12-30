@@ -1,6 +1,6 @@
 # ps5_dmafence: low memory under PS5 Linux, fenced until devices prove it
 
-On a PS5 (firmware 13.60, ps5-linux loader v2.5, kernel 7.3.3 of this setup), some pages that the
+On a PS5 (firmware 13.60, ps5-linux loader v2.5, kernels 7.3.3 and 7.3.8 of this setup), some pages that the
 loader's e820 map calls System RAM refuse device DMA: the write is dropped, a correctable machine
 check is logged (MCA status `dc2030000002085b`, banks 31-38, 256-byte slices of the 4 KiB page), and
 the transfer completes without its data. The M.2's reads into such page-cache pages produced
@@ -69,8 +69,15 @@ minutes apart, both measure-only:
 | usb (device writes, front port, unbounced) | 238204 | 0 |
 
 A third run with `--release` (release on since) found the same set and freed the rest:
-`fenced 19840 bad 19840 released 238204`, RAM (MemTotal) 14421 → 15352 MiB. Every boot since finds the
-same 19840 pages.
+`fenced 19840 bad 19840 released 238204`, RAM (MemTotal) 14421 → 15352 MiB. Every boot
+looked at since finds 19840 pages in the same four blocks (3264, 16, 8352 and 8208 pages), but **not at the same
+address**: the group moves from boot to boot, so a fixed `memmap=` list of bad pages would not work.
+
+| Boot | Kernel | First and last bad page |
+| --- | --- | --- |
+| 2026-12-15 | 7.3.3 | `b7a0000` - `1380ffff` (183-312 MiB) |
+| 2026-12-29 | 7.3.3 | `1f770000` - `2780ffff` (503-632 MiB) |
+| 2026-12-30 | 7.3.8 | `c6c0000` - `1480ffff` (198-328 MiB) |
 
 Stress after the release, same boot: no machine check and no I/O or ext4 error in any of it, and none
 on a released page since.

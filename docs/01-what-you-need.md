@@ -16,8 +16,8 @@
 | Item | Value |
 | --- | --- |
 | CPU | AMD Zen 2, 8 cores / 16 threads at 3.2 GHz |
-| GPU | gfx1013 ("Cyan Skillfish", the BC-250's chip), 36 CUs, wave32, PCI ID `1002:13fc`, up to 2230 MHz with kernel 7.3.3 |
-| RAM | 14.4 GiB visible to Linux, shared by CPU and GPU; 512 MiB VRAM carve-out (`vram.txt`). The low GiB is fenced at boot and its proven pages given back ([ps5_dmafence](../linux/kernel/ps5-dmafence.md); one console: MemTotal 15352 MiB) |
+| GPU | gfx1013 ("Cyan Skillfish", the BC-250's chip), 36 CUs, wave32, PCI ID `1002:13fc`, up to 2230 MHz with kernel 7.3.8 |
+| RAM | 14.4 GiB visible to Linux, shared by CPU and GPU; 512 MiB VRAM carve-out (`vram.txt`). The low GiB is fenced at boot and its proven pages given back ([ps5_dmafence](../linux/kernel/ps5-dmafence.md); one console: MemTotal 15352 MiB, or 15791 MiB with a [64 MiB carve-out](03-linux-ssd.md#the-dedicated-gpu-memory-vramtxt)) |
 | GPU memory | about 7 GiB device memory; the rest of the model's working set is page-locked host RAM |
 | M.2 | PCIe 4.0 x4, reads up to ~5.3 GB/s |
 
@@ -26,7 +26,7 @@
 ```
  PC (Docker)                                  PS5
  ───────────                                  ───
- step 3: build Linux 7.3.3          ──────▶   boots the USB SSD: minimal Ubuntu 26.04, ROCm 7.2.4,
+ step 3: build Linux 7.3.8          ──────▶   boots the USB SSD: minimal Ubuntu 26.04, ROCm 7.2.4,
          build the USB SSD system              user ps5, SSH, qwen4.service
                                                /home/ps5/        ~/compat, the gfx1013 rocBLAS (step 4)
                                                /data = internal M.2 (step 2)
@@ -37,7 +37,7 @@
 1. **M.2 as `/data`** (step 2), from the ps5-linux system you boot today.
 2. **The new system on the USB SSD** (step 3): built on the PC, booted on the PS5 in place of the ps5-linux drive.
    It is the ps5-linux userland without a desktop: ~600 MiB RAM used at idle instead of ~1.2 GiB, and the newer
-   kernel 7.3.3 with a GPU address-translation fix and full GPU clocks.
+   kernel 7.3.8 with a GPU address-translation fix and full GPU clocks.
 3. **ROCm, engine, model, service** (steps 4-7) on the PS5, over SSH.
 
 Everything the model needs is on the M.2; the USB SSD holds only the system. Both systems (ps5-linux drive and the

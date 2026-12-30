@@ -6,12 +6,12 @@ Ubuntu 26.04 from a USB SSD instead: the same userland and ROCm, no desktop.
 | | ps5-linux image (USB flash disk) | this system (USB SSD) |
 | --- | --- | --- |
 | RAM used by the OS, idle | ~1,160 MiB | **~590 MiB** (13.8 GiB available) |
-| Kernel | 7.2.3 | **7.3.3** + ps5-linux-patches `da36fbe` (9 Dec 2026) + the gfx1013 runlist patch |
+| Kernel | 7.2.3 | **7.3.8** + ps5-linux-patches `db267132` (30 Dec 2026) + this folder's patches ([what changed since 7.3.3](../linux/kernel/README.md#738-against-733)) |
 | GPU clock under load | ~1.96 GHz | **2.23 GHz** (`ps5-gpufreq`, 85 °C limit) |
 | GPU memory fixes | - | the gfx1013 TLB flush fix (ps5-linux-patches #77); the GPU may use up to 10 GiB of RAM |
 | Desktop, Wi-Fi, Bluetooth, snap, cups, ... | yes | no (Ethernet + SSH only) |
 
-Measured with the same model and settings: decode +4 to +9 % from the kernel alone (GPU clock), the same output
+Measured with the same model and settings, on 7.3.3: decode +4 to +9 % from the kernel alone (GPU clock), the same output
 tokens, and the kernel's TLB flush fix covers the mechanism behind the long-answer GPU page faults seen on 7.2.3.
 
 Everything in this step runs on your **PC** (Linux, Docker, `sudo`), until "First boot".
@@ -23,8 +23,8 @@ cd ~/strata-ps5/linux/kernel
 ./make-kernel.sh                 # -> /var/tmp/ps5-kernel/staging   (15-40 min, ~12 GB in /var/tmp)
 ```
 
-It downloads Linux 7.3.3 from kernel.org and `linux.patch`, `.config` and `firmware/amdgpu/ps5_vcn.bin` of
-[ps5-linux-patches](https://github.com/ps5-linux/ps5-linux-patches) at commit `da36fbe`, checks each file's SHA-256
+It downloads Linux 7.3.8 from kernel.org and `linux.patch`, `.config` and `firmware/amdgpu/ps5_vcn.bin` of
+[ps5-linux-patches](https://github.com/ps5-linux/ps5-linux-patches) at commit `db267132`, checks each file's SHA-256
 against the one this setup was built from, applies the ps5-linux patch and this folder's
 `gfx1013-runlist-flush.patch` (an opt-in compute runlist rebuild, see [09](09-how-it-works.md)), and builds in Docker:
 the kernel and modules in `debian:trixie` (gcc 14, as upstream builds it), the initrd in `ubuntu:26.04`
@@ -102,7 +102,9 @@ SSH server are all set up on the PC before the first boot, and the network comes
 
 1. Power the PS5 off. **Unplug the ps5-linux drive** and plug the SSD into the same port (the rear USB-A port). With
    both plugged in, the loader takes the first drive it finds and you cannot tell which system starts.
-2. Start Linux exactly as before (the same loader, started the same way). The TV shows the kernel messages and then a login prompt.
+2. Start Linux exactly as before (the same loader, started the same way). The loader puts the console into rest mode.
+   **Once the light is orange, wait 4 minutes, then press the power button once.** Pressed too early, the PS5 comes
+   back to its own home screen and Linux never starts ([10](10-troubleshooting.md)). The TV shows the kernel messages and then a login prompt.
 3. Find the console's address (your router's DHCP list, or log in on the TV and run `ip -br a`). The system sends the
    same DHCP client id as the ps5-linux image, so most routers hand out the address the console had before.
 4. `ssh ps5@<ps5-ip>`. The new system has its own SSH host keys: if `ssh` warns that the host key changed, run
@@ -113,7 +115,7 @@ SSH server are all set up on the PC before the first boot, and the network comes
 free -m                          # ~600 MiB used
 systemctl --failed               # nothing
 cat /proc/cmdline                # root=LABEL=ps5llm ... ttm.pages_limit=2621440 amdgpu.no_system_mem_limit=1
-uname -r                         # 7.3.3
+uname -r                         # 7.3.8
 lsmod | grep amdgpu; ls -l /dev/kfd
 /opt/rocm/bin/rocminfo | grep -m1 gfx1013
 findmnt /data /boot/efi          # /data = the M.2 (after step 2)
@@ -137,20 +139,39 @@ root=LABEL=ps5llm rw rootwait console=ttyTitania0 console=tty0 video=DP-1:1920x1
 | --- | --- |
 | `root=LABEL=ps5llm` | the SSD's root; the ps5-linux drive's is `ubuntu2604`, so the two are never confused |
 | `amdgpu.gttsize=13200` | (our ps5-linux image had it, newer ones may not) the GPU may map up to ~12.9 GiB of system RAM |
-| `cpufreq.default_governor=performance` | kernel 7.3.3 adds CPU clock scaling; this keeps every core at 3.2 GHz, as on 7.2.3 |
+| `cpufreq.default_governor=performance` | kernel 7.3.3 added CPU clock scaling; this keeps every core at 3.2 GHz, as on 7.2.3 |
 | `ttm.pages_limit=2621440` | lets the GPU use up to 10 GiB of RAM. The default is half the RAM (7.05 GiB): the int8 K/V at 256K was refused, and the GPU paused for seconds when the limit was near |
 | `amdgpu.no_system_mem_limit=1` | the GPU compute driver's own system-memory limit (~12.4 GiB) counts the engine's page-locked RAM tier; without this the picture reader's GPU memory is refused although RAM is free |
 | `ps5_dmafence=1008M@16M` | fences 16 MiB-1 GiB at boot: some of those pages silently drop device DMA writes (zero-filled files from the M.2). `ps5-dmafence.service` proves the pages by NVMe and GPU DMA before the server starts and gives the good ones back (`cat /sys/kernel/ps5_dmafence/status`). Needs this setup's kernel. [linux/kernel/ps5-dmafence.md](../linux/kernel/ps5-dmafence.md) |
 
-To change it: `sudo nano /boot/efi/cmdline.txt`, keep one line, reboot (power off and on).
+To change it: `sudo nano /boot/efi/cmdline.txt`, keep one line, reboot (power off and on). Optional: `loglevel=3` keeps
+the kernel's messages (such as the machine checks the boot test provokes) off the TV; `dmesg` still has them.
+
+### The dedicated GPU memory (`vram.txt`)
+
+`vram.txt`, beside `cmdline.txt`, is the RAM the loader sets aside for the GPU, in hex. The ps5-linux image has
+`0x20000000` (512 MiB), right for a desktop and games. This system shows a text console, and ROCm allocates in ordinary
+RAM: 10 MiB of the 512 were used at idle and 22 MiB at most with the engine and the picture reader. With 64 MiB the
+other 448 go to Linux. One console, 30 Dec 2026: MemTotal 15352 → 15791 MiB with this and the step from 7.3.3 to
+7.3.8; 398 of the 448 MiB were tested by the CPU and by M.2 DMA, 0 errors.
+
+```sh
+sudo cp /boot/efi/vram.txt /boot/efi/vram-512.txt
+echo 0x04000000 | sudo tee /boot/efi/vram.txt        # 64 MiB; then power off and on
+cat /sys/class/drm/card*/device/mem_info_vram_total   # after the restart: 67108864
+```
+
+`build-ssd.sh` keeps the value of your own drive. 64 MiB was tried on one console, at 1080p, without a desktop; less
+was not tried (32 MiB is likely too little). If the TV stays black after the change, put the SSD into a PC and write
+`0x20000000` back into `vram.txt` on `PS5LLMBOOT`.
 
 ## 3.6 Going back, and kernel files
 
 - **Back to the ps5-linux system:** power off, plug the ps5-linux drive back in instead of the SSD, start Linux.
   Nothing on that drive was changed. Both systems see the same `/data`.
-- `install-kernel.sh` keeps the kernel that was on the FAT partition before its first run as `bzImage-prev`,
-  `initrd.img-prev`, `cmdline-prev.txt` (once: later runs do not overwrite them). To boot it, rename those three to `bzImage`, `initrd.img`, `cmdline.txt` (from a PC, or from
-  the running system in `/boot/efi`).
+- `install-kernel.sh` keeps the kernel it replaces on the FAT partition under its version, for example `bzImage-7.3.3`,
+  `initrd.img-7.3.3`, `cmdline-7.3.3.txt` (before 30 Dec 2026: only the first one, as `bzImage-prev`, ...). To boot it,
+  copy those three over `bzImage`, `initrd.img`, `cmdline.txt` (from a PC, or from the running system in `/boot/efi`).
 - A new kernel later: `make-kernel.sh`, then with the SSD in the PC, its root partition mounted at `/mnt/r` and the FAT
   partition at `/mnt/b`: `sudo linux/kernel/install-kernel.sh /mnt/r /mnt/b`.
 
@@ -171,7 +192,11 @@ The system uses Ethernet. For Wi-Fi: `sudo rm /etc/modprobe.d/ps5llm-unused-hard
 
 ## What was tested
 
-- **Kernel:** 3.1 builds this console's running kernel. `make-kernel.sh` was re-run from scratch twice on 10 Dec 2026:
+- **Kernel 7.3.8** (30 Dec 2026): built with the commands of `build-kernel.sh` from the same downloads and patches, and
+  booted on one console: 519 modules, no failed service, the server at the same speed as on 7.3.3
+  ([numbers](../linux/kernel/README.md#738-against-733)). The initrd it booted was 7.3.3's with the modules replaced by
+  7.3.8's; the one a fresh `build-initrd.sh` makes for 7.3.8 has not been booted.
+- **Kernel 7.3.3:** `make-kernel.sh` was re-run from scratch twice on 10 Dec 2026:
   all downloads matched their SHA-256, and the result has the same `.config`, the same 519 modules and the same
   compiler as the kernel the console boots.
 - **SSD system:** `build-ssd.sh` turns the commands that built this console's SSD on 9 Dec 2026 into one script, with two
